@@ -521,12 +521,14 @@ export const normalizeTag = (tag) => {
 
 export const createServiceProvider = async (c) => {
   try {
-    let body = {};
-    try {
-      body = await c.req.parseBody({ all: true });
-    } catch (_) {
-      body = await c.req.json().catch(() => ({}));
-    }
+const contentType = c.req.header('content-type') || '';
+let body = {};
+
+if (contentType.includes('application/json')) {
+  body = await c.req.json().catch(() => ({}));
+} else {
+  body = await c.req.parseBody({ all: true }).catch(() => ({}));
+}
 
     const name = body['name'];
     const mobile = body['mobile'];
