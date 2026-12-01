@@ -1011,113 +1011,6 @@ export const addTicketBilling = async (c) => {
   }
 };
 
-export const getHomeServiceHistory = async (c) => {
-  try {
-    // 1. Get user identifier (phone or userId)
-    const phoneParam = c.req.param("phone") || c.req.query("phone");
-
-    if (!phoneParam) {
-      return c.json({
-        success: false,
-        message: "Customer phone number is required."
-      }, 400);
-    }
-
-    const cleanPhone = phoneParam.trim();
-    const numMobile = Number(cleanPhone);
-
-    const tickets = await withDatabase(mongoUri, async (db) => {
-      const usersCol = db.collection("Users");
-      const homesCol = db.collection("Homes");
-      const ticketsCol = db.collection("wekan-services");
-
-      // STEP A: Find User Document
-      const user = await usersCol.findOne({
-        $or: [
-          { mobile: cleanPhone },
-          { mobile: isNaN(numMobile) ? cleanPhone : numMobile }
-        ]
-      });
-
-      // STEP B: Find all Homes linked to this user or phone number
-      const homeQueryFilters = [
-        { mobile: cleanPhone }
-      ];
-
-      if (user) {
-        homeQueryFilters.push(
-          { ownerId: user._id },
-          { userId: user._id },
-          { members: user._id },
-          { memberIds: user._id }
-        );
-      }
-
-      const userHomes = await homesCol.find({ $or: homeQueryFilters }).toArray();
-
-      // STEP C: Collect all member User IDs & member mobile numbers across those homes
-      const memberUserIds = new Set();
-      const memberPhones = new Set([cleanPhone]);
-
-      userHomes.forEach((home) => {
-        if (home.ownerId) memberUserIds.add(home.ownerId.toString());
-        if (home.userId) memberUserIds.add(home.userId.toString());
-
-        const membersList = [...(home.members || []), ...(home.memberIds || [])];
-        membersList.forEach((mId) => {
-          if (mId) memberUserIds.add(mId.toString());
-        });
-
-        if (home.mobile) memberPhones.add(String(home.mobile).trim());
-      });
-
-      // Fetch user documents for all co-members to grab their mobile numbers as well
-      if (memberUserIds.size > 0) {
-        const objectIds = Array.from(memberUserIds)
-          .filter((id) => ObjectId.isValid(id))
-          .map((id) => new ObjectId(id));
-
-        const coMembers = await usersCol.find({ _id: { $in: objectIds } }).toArray();
-        coMembers.forEach((m) => {
-          if (m.mobile) memberPhones.add(String(m.mobile).trim());
-        });
-      }
-
-      // STEP D: Fetch all tickets raised by ANY household member
-      const homeObjectIds = userHomes.map((h) => h._id);
-      const homeStringIds = userHomes.map((h) => h._id.toString());
-      const allPhones = Array.from(memberPhones);
-
-      const records = await ticketsCol.find({
-        $or: [
-          { homeId: { $in: [...homeObjectIds, ...homeStringIds] } },
-          { "customerDetails.phone": { $in: allPhones } }
-        ]
-      })
-        .sort({ createdAt: -1 })
-        .toArray();
-
-      return records;
-    });
-
-    return c.json({
-      success: true,
-      message: "Household service history retrieved successfully.",
-      count: tickets.length,
-      data: tickets
-    }, 200);
-
-  } catch (error) {
-    console.error("❌ Get Home Service History Error:", error);
-    return c.json({
-      success: false,
-      message: "Failed to retrieve household service history.",
-      error: error.message
-    }, 500);
-  }
-};
-
-
 export const submitTicketRating = async (c) => {
   try {
     let body = {};
@@ -1276,16 +1169,14 @@ const STATUS_NOTIFICATION_MAP = {
   },
 };
 
-/**
- * 1. Create Service Ticket & Alert Provider
- */
+
 export const createServiceTicket = async (c) => {
   try {
     let body = {};
     try {
       body = await c.req.json();
     } catch (_) {
-      body = await c.req.parseBody();
+      body = await c.req.parseBody().catch(() => ({}));
     }
 
     const customerName = body.customerName || body.customer_name;
@@ -1293,6 +1184,7 @@ export const createServiceTicket = async (c) => {
     const address = body.address;
     const description = body.description || body.notes || "Service Request";
     const providerMobile = body.providerMobile;
+    const homeId = body.homeId || body.home_id || null;
 
     const rawAvailableTime = body.availableTime || body.preferredTime || body.timeSlot;
     const availableTime = rawAvailableTime ? String(rawAvailableTime).trim() : "Flexible / Not specified";
@@ -1310,9 +1202,35 @@ export const createServiceTicket = async (c) => {
     const cleanAddress = String(address).trim();
     const cleanDescription = String(description).trim();
 
+    // Standardize homeId format
+    let targetHomeObjectId = null;
+    let targetHomeIdStr = null;
+
+    if (homeId && ObjectId.isValid(String(homeId).trim())) {
+      targetHomeObjectId = new ObjectId(String(homeId).trim());
+      targetHomeIdStr = targetHomeObjectId.toString();
+    } else if (homeId) {
+      targetHomeIdStr = String(homeId).trim();
+    }
+
     const ticketResult = await withDatabase(mongoUri, async (db) => {
       const providerCollection = db.collection("service-providers");
       const wekanServiceCollection = db.collection("wekan-services");
+      const homesCollection = db.collection("homes");
+
+      // Verify or auto-resolve home if homeId wasn't passed directly
+      if (!targetHomeObjectId && cleanAddress) {
+        const foundHome = await homesCollection.findOne({
+          $or: [
+            { address: cleanAddress },
+            { mobile: cleanCustomerMobile }
+          ]
+        });
+        if (foundHome) {
+          targetHomeObjectId = foundHome._id;
+          targetHomeIdStr = foundHome._id.toString();
+        }
+      }
 
       // 1. Fetch Provider record to get board context
       let provider = await providerCollection.findOne({ mobile: cleanProviderMobile });
@@ -1343,7 +1261,7 @@ export const createServiceTicket = async (c) => {
 
       // 3. Format details and create card in Wekan
       const cardTitle = `Ticket: ${cleanCustomerName} (${cleanCustomerMobile})`;
-      const cardDescription = `Customer Name: ${cleanCustomerName}\nCustomer Phone: ${cleanCustomerMobile}\nAddress: ${cleanAddress}\nAvailable Time: ${availableTime}\nDescription: ${cleanDescription}`;
+      const cardDescription = `Home ID: ${targetHomeIdStr || "N/A"}\nCustomer Name: ${cleanCustomerName}\nCustomer Phone: ${cleanCustomerMobile}\nAddress: ${cleanAddress}\nAvailable Time: ${availableTime}\nDescription: ${cleanDescription}`;
 
       const cardId = await createServiceCard(boardId, newListId, {
         title: cardTitle,
@@ -1351,9 +1269,11 @@ export const createServiceTicket = async (c) => {
         customerPhone: cleanCustomerMobile,
       });
 
-      // 4. Save ticket document in 'wekan-services' collection
+      // 4. Save ticket document with explicit homeId anchors
       const ticketRecord = {
         ticketId: `TICK-${Date.now()}`,
+        homeId: targetHomeObjectId || targetHomeIdStr || null,
+        homeIdStr: targetHomeIdStr || null,
         assignedTo: cleanProviderMobile,
         customerDetails: {
           name: cleanCustomerName,
@@ -1385,6 +1305,7 @@ export const createServiceTicket = async (c) => {
       data: {
         type: "SERVICE_TICKET",
         ticketId: ticketResult.ticketId,
+        homeId: targetHomeIdStr || "",
         customerName: cleanCustomerName,
         customerPhone: cleanCustomerMobile,
       },
@@ -1405,6 +1326,196 @@ export const createServiceTicket = async (c) => {
       success: false,
       message: "Failed to create service ticket",
       error: error.message,
+    }, 500);
+  }
+};
+
+export const getHomeServiceHistory = async (c) => {
+  try {
+    const phoneParam = c.req.param("phone") || c.req.query("phone");
+    const rawHomeId = c.req.param("homeId") || c.req.query("homeId");
+
+    if (!phoneParam) {
+      return c.json({
+        success: false,
+        message: "Customer phone number is required."
+      }, 400);
+    }
+
+    const cleanPhone = phoneParam.trim();
+    const numMobile = Number(cleanPhone);
+    const cleanHomeId = rawHomeId ? String(rawHomeId).trim() : null;
+
+    const tickets = await withDatabase(mongoUri, async (db) => {
+      const usersCol = db.collection("users");
+      const homesCol = db.collection("homes");
+      const ticketsCol = db.collection("wekan-services");
+
+      // 1. Locate User Document
+      const user = await usersCol.findOne({
+        $or: [
+          { mobile: cleanPhone },
+          { mobile: isNaN(numMobile) ? cleanPhone : numMobile }
+        ]
+      });
+
+      const userObjectId = user?._id || null;
+      const userStringId = user?._id ? user._id.toString() : null;
+
+      // 2. Resolve Target Home(s)
+      let targetHomes = [];
+
+      if (cleanHomeId) {
+        // Specific house selected
+        const homeFilter = {
+          $and: [
+            {
+              $or: [
+                ...(ObjectId.isValid(cleanHomeId) ? [{ _id: new ObjectId(cleanHomeId) }] : []),
+                { _id: cleanHomeId },
+                { homeId: cleanHomeId }
+              ]
+            },
+            {
+              $or: [
+                { mobile: cleanPhone },
+                ...(userObjectId ? [
+                  { ownerId: userObjectId },
+                  { ownerId: userStringId },
+                  { userId: userObjectId },
+                  { members: userObjectId },
+                  { members: userStringId },
+                  { memberIds: userObjectId },
+                  { memberIds: userStringId }
+                ] : [])
+              ]
+            }
+          ]
+        };
+
+        const singleHome = await homesCol.findOne(homeFilter);
+
+        if (!singleHome) {
+          throw new Error("HOME_NOT_FOUND_OR_FORBIDDEN");
+        }
+        targetHomes = [singleHome];
+      } else {
+        // Fallback: Fetch all houses linked to the user
+        const homeQueryFilters = [{ mobile: cleanPhone }];
+        if (userObjectId) {
+          homeQueryFilters.push(
+            { ownerId: userObjectId },
+            { ownerId: userStringId },
+            { userId: userObjectId },
+            { members: userObjectId },
+            { members: userStringId },
+            { memberIds: userObjectId },
+            { memberIds: userStringId }
+          );
+        }
+        targetHomes = await homesCol.find({ $or: homeQueryFilters }).toArray();
+      }
+
+      if (targetHomes.length === 0) {
+        return [];
+      }
+
+      // 3. Collect Target Home Identifiers
+      const homeObjectIds = [];
+      const homeStringIds = [];
+      const memberUserIds = new Set();
+      const memberPhones = new Set([cleanPhone]);
+      const homeAddresses = [];
+
+      targetHomes.forEach((home) => {
+        if (home._id) {
+          homeObjectIds.push(home._id);
+          homeStringIds.push(home._id.toString());
+        }
+        if (home.homeId) {
+          homeStringIds.push(String(home.homeId));
+        }
+        if (home.address) {
+          homeAddresses.push(home.address.trim());
+        }
+
+        if (home.ownerId) memberUserIds.add(home.ownerId.toString());
+        if (home.userId) memberUserIds.add(home.userId.toString());
+
+        const membersList = [...(home.members || []), ...(home.memberIds || [])];
+        membersList.forEach((mId) => {
+          if (mId) memberUserIds.add(mId.toString());
+        });
+
+        if (home.mobile) memberPhones.add(String(home.mobile).trim());
+      });
+
+      // Fetch phone numbers of household members for this target house
+      if (memberUserIds.size > 0) {
+        const objectIds = Array.from(memberUserIds)
+          .filter((id) => ObjectId.isValid(id))
+          .map((id) => new ObjectId(id));
+
+        const coMembers = await usersCol.find({ _id: { $in: objectIds } }).toArray();
+        coMembers.forEach((m) => {
+          if (m.mobile) memberPhones.add(String(m.mobile).trim());
+        });
+      }
+
+      const allMemberPhones = Array.from(memberPhones);
+      const allHomeIds = [...homeObjectIds, ...homeStringIds];
+
+      // 4. Construct Query: New tickets (with homeId) + Legacy tickets (phone + address fallback)
+      const ticketOrConditions = [
+        { homeId: { $in: allHomeIds } },
+        { homeIdStr: { $in: homeStringIds } }
+      ];
+
+      // For older tickets that don't have homeId saved:
+      if (homeAddresses.length > 0) {
+        ticketOrConditions.push({
+          $and: [
+            { "customerDetails.phone": { $in: allMemberPhones } },
+            { "customerDetails.address": { $in: homeAddresses } }
+          ]
+        });
+      } else {
+        ticketOrConditions.push({
+          "customerDetails.phone": { $in: allMemberPhones }
+        });
+      }
+
+      const records = await ticketsCol
+        .find({ $or: ticketOrConditions })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      return records;
+    });
+
+    return c.json({
+      success: true,
+      message: cleanHomeId
+        ? "Selected home service history retrieved successfully."
+        : "Household service history retrieved successfully.",
+      count: tickets.length,
+      data: tickets
+    }, 200);
+
+  } catch (error) {
+    console.error("❌ Get Home Service History Error:", error);
+
+    if (error.message === "HOME_NOT_FOUND_OR_FORBIDDEN") {
+      return c.json({
+        success: false,
+        message: "Home record not found or you do not have permission to view its history."
+      }, 403);
+    }
+
+    return c.json({
+      success: false,
+      message: "Failed to retrieve household service history.",
+      error: error.message
     }, 500);
   }
 };
