@@ -2,7 +2,7 @@ import 'dotenv/config';
 import axios from "axios";
 import { withDatabase } from '../utils/config.js';
 import {  notifyUserByMobile } from '../utils/fcmHelper.js';
-import { scrapeServiceCenters, scrapeHomeServices } from '../services/scrapeService.js';
+import { scrapeServiceCenters } from '../services/scrapeService.js';
 import { ObjectId } from "mongodb";
 import { uploadToR2 } from "../services/r2.service.js";
 import { createServiceCard, moveCardToList, createProviderBoard, getWekanAuthHeaders } from '../services/wekan.js';
@@ -90,6 +90,7 @@ export const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
 };
 
 
+
 export const getNearbyService = async (c) => {
   try {
     let body = {};
@@ -99,19 +100,20 @@ export const getNearbyService = async (c) => {
       // Body was empty or not JSON; fallback to query params
     }
 
-    // 👤 Customer Phone from Auth Header
+    // Customer Phone from Auth Header
     const customerPhoneHeader = c.req.header('x-user-phone') || '';
     const cleanCustomerPhone = normalizePhone(customerPhoneHeader);
 
     const rawBrand = body.brand || c.req.query('brand') || '';
     const rawProduct = body.product || c.req.query('product') || '';
-    const rawPincode = body.pincode || c.req.query('pincode') || '';
+    const rawHomeId = body.homeId || body.home_id || c.req.query('homeId') || '';
 
+    // Mobile fallback coordinates
     const rawLat = body.latitude ?? body.lat ?? c.req.query('latitude') ?? c.req.query('lat') ?? null;
     const rawLng = body.longitude ?? body.lng ?? c.req.query('longitude') ?? c.req.query('lng') ?? null;
 
-    const lat = rawLat !== null ? parseFloat(rawLat) : null;
-    const lng = rawLng !== null ? parseFloat(rawLng) : null;
+    let lat = rawLat !== null && !isNaN(parseFloat(rawLat)) ? parseFloat(rawLat) : null;
+    let lng = rawLng !== null && !isNaN(parseFloat(rawLng)) ? parseFloat(rawLng) : null;
 
     const isUnderWarranty =
       body.isUnderWarranty === true ||
@@ -129,37 +131,76 @@ export const getNearbyService = async (c) => {
 
     const brand = cleanValue(rawBrand);
     const product = cleanValue(rawProduct);
-    const pincode = cleanValue(rawPincode);
+    const homeId = cleanValue(rawHomeId);
 
-    const hasCoordinates = lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng);
-
-    // Latitude & Longitude are strictly required for spatial mapping
-    if (!hasCoordinates || (!brand && !product)) {
-      console.warn(`⚠️ Validation Failed [400]: brand="${rawBrand}", product="${rawProduct}", lat="${rawLat}", lng="${rawLng}"`);
+    if (!brand && !product) {
       return c.json({
         success: false,
-        message: 'Accurate coordinates (latitude and longitude) and at least one search term (brand or product) are required.'
+        message: 'At least one search term (brand or product) is required.'
       }, 400);
     }
 
-    const userCoords = { lat, lng };
-
     const response = await withDatabase(mongoUri, async (db) => {
+      const homesCollection = db.collection('homes');
       const cacheCollection = db.collection('service_cache');
 
-      // Grid-level coordinate caching (~1.1 km area per cell)
+      // -------------------------------------------------------------
+      // 1. Resolve Coordinates (Priority: Home ID DB -> Mobile Fallback)
+      // -------------------------------------------------------------
+      if (homeId) {
+        const homeQuery = {
+          $or: [
+            ...(ObjectId.isValid(homeId) ? [{ _id: new ObjectId(homeId) }] : []),
+            { _id: homeId },
+            { homeId: homeId }
+          ]
+        };
+
+        const homeDoc = await homesCollection.findOne(homeQuery);
+
+        if (homeDoc) {
+          if (
+            homeDoc.latitude !== undefined && homeDoc.latitude !== null &&
+            homeDoc.longitude !== undefined && homeDoc.longitude !== null
+          ) {
+            const hLat = parseFloat(homeDoc.latitude);
+            const hLng = parseFloat(homeDoc.longitude);
+            if (!isNaN(hLat) && !isNaN(hLng)) {
+              lat = hLat;
+              lng = hLng;
+            }
+          } else if (
+            Array.isArray(homeDoc.location?.coordinates) &&
+            homeDoc.location.coordinates.length === 2
+          ) {
+            const hLng = parseFloat(homeDoc.location.coordinates[0]);
+            const hLat = parseFloat(homeDoc.location.coordinates[1]);
+            if (!isNaN(hLat) && !isNaN(hLng)) {
+              lat = hLat;
+              lng = hLng;
+            }
+          }
+        }
+      }
+
+      const hasCoordinates = lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng);
+
+      if (!hasCoordinates) {
+        console.warn(`⚠️ Coordinates Missing: homeId="${homeId}", mobileLat="${rawLat}", mobileLng="${rawLng}"`);
+        throw new Error('NO_COORDINATES_AVAILABLE');
+      }
+
+      const userCoords = { lat, lng };
       const coordCacheSlug = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
 
       // -------------------------------------------------------------
-      // TIER 1: ACTIVE WARRANTY -> Google Places (Strictly Lat / Lng)
+      // TIER 1: ACTIVE WARRANTY -> Google Places
       // -------------------------------------------------------------
       if (isUnderWarranty) {
-        console.log(`🛡️ Tier 1 Triggered: Searching Authorized Centers for ${brand} ${product} near (${lat}, ${lng})`);
         const cacheKey = `tier1_${brand}_${product}_${coordCacheSlug}`.toLowerCase().replace(/[^a-z0-9]/g, '');
 
         const cached = await cacheCollection.findOne({ key: cacheKey });
         if (cached && (Date.now() - cached.timestamp) < CACHE_EXPIRATION_MS) {
-          console.log(`💾 Cache Hit (Tier 1): ${cacheKey}`);
           return { tier: 1, tierName: 'Brand Authorized', data: cached.data };
         }
 
@@ -180,10 +221,8 @@ export const getNearbyService = async (c) => {
       }
 
       // -------------------------------------------------------------
-      // TIER 2: OUT OF WARRANTY -> Zhini Verified Providers (Coordinate Radius + Trust Scoring)
+      // TIER 2: OUT OF WARRANTY -> Zhini Verified Providers
       // -------------------------------------------------------------
-      console.log(`🔍 Checking Tier 2: Zhini Local Providers for "${product || brand}" at (${lat}, ${lng})`);
-
       try {
         const providerCollection = db.collection('service-providers');
         const wekanCollection = db.collection('wekan-service');
@@ -191,13 +230,10 @@ export const getNearbyService = async (c) => {
         const targetProductTag = normalizeTag(product);
         const targetBrandTag = normalizeTag(brand);
 
-        // 1. Fetch active providers
         const activeProviders = await providerCollection.find({ status: 'active' }).toArray();
 
-        // 2. Filter by Expertise & Strict Coordinate Proximity
         const matchingProviders = activeProviders
           .map((provider) => {
-            // A. Expertise Match
             const providerTags = Array.isArray(provider.expertise)
               ? provider.expertise.map(normalizeTag)
               : [];
@@ -214,7 +250,6 @@ export const getNearbyService = async (c) => {
 
             if (!isTagMatch) return null;
 
-            // B. Extract Provider Coordinates (GeoJSON [lng, lat] or top-level)
             let pLat = null;
             let pLng = null;
 
@@ -226,19 +261,17 @@ export const getNearbyService = async (c) => {
               pLng = parseFloat(provider.longitude);
             }
 
-            // Provider must have onboarding coordinates
             if (pLat === null || isNaN(pLat) || pLng === null || isNaN(pLng)) {
               return null;
             }
 
-            // C. Spatial Radius Check
             const distanceKm = parseFloat(
               calculateDistanceKm(lat, lng, pLat, pLng).toFixed(2)
             );
             const operationalRadius = Number(provider.serviceRadiusKm) || 15;
 
             if (distanceKm > operationalRadius) {
-              return null; // Outside provider's operational range
+              return null;
             }
 
             return {
@@ -248,9 +281,7 @@ export const getNearbyService = async (c) => {
           })
           .filter(Boolean);
 
-        // 3. Social Proof, History, and Rating Enrichment
         if (matchingProviders.length > 0) {
-          // A. User Personal Service History
           let userPastMobiles = new Set();
           if (cleanCustomerPhone) {
             const customerTickets = await wekanCollection.find({
@@ -264,26 +295,9 @@ export const getNearbyService = async (c) => {
             });
           }
 
-          // B. Neighbor Service Volume (Wekan tickets matching pincode or city area)
-          let neighborCountMap = {};
-          if (pincode) {
-            const neighborTickets = await wekanCollection.find({
-              'customerDetails.address': { $regex: pincode }
-            }).toArray();
-
-            neighborTickets.forEach((t) => {
-              if (t.assignedTo) {
-                const pPhone = normalizePhone(t.assignedTo);
-                neighborCountMap[pPhone] = (neighborCountMap[pPhone] || 0) + 1;
-              }
-            });
-          }
-
-          // C. Map Output Representation
           const rankedProviders = matchingProviders.map((provider) => {
             const pPhone = normalizePhone(provider.mobile);
             const hasUsedBefore = userPastMobiles.has(pPhone);
-            const neighborServiceCount = neighborCountMap[pPhone] || 0;
             const parsedRating = provider.rating ? parseFloat(provider.rating) : 4.5;
 
             return {
@@ -291,7 +305,6 @@ export const getNearbyService = async (c) => {
               name: provider.name,
               mobile: provider.mobile,
               address: provider.address,
-              pincode: provider.pincode,
               shopImageUrl: provider.shopImageUrl || null,
               serviceRadiusKm: provider.serviceRadiusKm || 15,
               distanceKm: provider.distanceKm,
@@ -300,29 +313,18 @@ export const getNearbyService = async (c) => {
               gstNumber: provider.gstNumber || null,
               expertise: provider.expertise || [],
               hasUsedBefore,
-              neighborServiceCount,
             };
           });
 
-          // D. Multi-Factor Ranking: Past Provider -> Neighbor Trust -> Rating -> Proximity
           rankedProviders.sort((a, b) => {
-            // 1. Used previously by the same user
             if (a.hasUsedBefore !== b.hasUsedBefore) {
               return b.hasUsedBefore ? 1 : -1;
             }
-            // 2. Neighbor service volume (local proof)
-            if (b.neighborServiceCount !== a.neighborServiceCount) {
-              return b.neighborServiceCount - a.neighborServiceCount;
-            }
-            // 3. Provider rating
             if (b.rating !== a.rating) {
               return b.rating - a.rating;
             }
-            // 4. Physical proximity (nearest first)
             return a.distanceKm - b.distanceKm;
           });
-
-          console.log(`🎯 Tier 2 Hit: Found ${rankedProviders.length} Zhini Partner(s) within operational radius`);
 
           return {
             tier: 2,
@@ -335,14 +337,12 @@ export const getNearbyService = async (c) => {
       }
 
       // -------------------------------------------------------------
-      // TIER 3 (Fallback): OUT OF WARRANTY + NO LOCAL ZHINI PARTNER -> Google Places (Strictly Lat / Lng)
+      // TIER 3 (Fallback): OUT OF WARRANTY -> Google Places
       // -------------------------------------------------------------
-      console.log(`🏢 Tier 3 Fallback Triggered: Fetching local centers for ${brand || product} near (${lat}, ${lng})`);
       const cacheKeyTier3 = `tier3_${brand}_${product}_${coordCacheSlug}`.toLowerCase().replace(/[^a-z0-9]/g, '');
 
       const cachedTier3 = await cacheCollection.findOne({ key: cacheKeyTier3 });
       if (cachedTier3 && (Date.now() - cachedTier3.timestamp) < CACHE_EXPIRATION_MS) {
-        console.log(`💾 Cache Hit (Tier 3): ${cacheKeyTier3}`);
         return { tier: 3, tierName: 'General Top Rated', data: cachedTier3.data };
       }
 
@@ -378,83 +378,17 @@ export const getNearbyService = async (c) => {
     }, 200);
 
   } catch (error) {
+    if (error.message === 'NO_COORDINATES_AVAILABLE') {
+      return c.json({
+        success: false,
+        message: 'Could not determine location. Please provide a valid homeId with saved coordinates or enable device location.'
+      }, 400);
+    }
+
     console.error('❌ Service Controller Error:', error);
     return c.json({ success: false, message: 'Internal Server Error', error: error.message }, 500);
   }
 };
-
-
-export const getNearbyHomeServices = async (c) => {
-  try {
-    let body = {};
-    try {
-      body = await c.req.json();
-    } catch (_) {
-      body = await c.req.parseBody().catch(() => ({}));
-    }
-
-    const serviceType = (body.serviceType || body.category || c.req.query('serviceType') || '').trim();
-
-    const rawLat = body.latitude ?? body.lat ?? c.req.query('latitude') ?? c.req.query('lat') ?? null;
-    const rawLng = body.longitude ?? body.lng ?? c.req.query('longitude') ?? c.req.query('lng') ?? null;
-
-    const lat = rawLat !== null && !isNaN(Number(rawLat)) ? Number(rawLat) : null;
-    const lng = rawLng !== null && !isNaN(Number(rawLng)) ? Number(rawLng) : null;
-    const hasCoordinates = lat !== null && lng !== null;
-
-    if (!serviceType || !hasCoordinates) {
-      return c.json({
-        success: false,
-        message: 'serviceType and valid coordinates (latitude and longitude) are required.'
-      }, 400);
-    }
-
-    const userCoords = { lat, lng };
-
-    // Group by ~1.1 km area grid for caching
-    const coordCacheSlug = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
-    const cacheKey = `home_service_${serviceType}_${coordCacheSlug}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-    const servicesData = await withDatabase(mongoUri, async (db) => {
-      const collection = db.collection('common_cache');
-
-      // 1. Check Cache
-      const cached = await collection.findOne({ key: cacheKey });
-      if (cached && (Date.now() - cached.timestamp) < CACHE_EXPIRATION_MS) {
-        console.log(`💾 Cache Hit (Home Services): ${cacheKey}`);
-        return cached.data;
-      }
-
-      // 2. Fetch live local technicians using coordinates
-      console.log(`🌐 Fetching live local services for "${serviceType}" at (${lat}, ${lng})...`);
-      const freshData = await scrapeHomeServices(serviceType, userCoords, { maxDistanceKm: 30 });
-
-      const topServices = freshData.slice(0, 20);
-
-      if (topServices.length > 0) {
-        await collection.updateOne(
-          { key: cacheKey },
-          { $set: { key: cacheKey, data: topServices, timestamp: Date.now() } },
-          { upsert: true }
-        );
-      }
-
-      return topServices;
-    });
-
-    return c.json({
-      success: true,
-      category: serviceType,
-      count: servicesData.length,
-      data: servicesData
-    }, 200);
-
-  } catch (error) {
-    console.error("❌ Home Services Controller Error:", error);
-    return c.json({ success: false, message: "Internal Server Error", error: error.message }, 500);
-  }
-};
-
 
 
 //Service Provider Part//
