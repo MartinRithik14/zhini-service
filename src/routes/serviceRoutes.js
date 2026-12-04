@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
-import { getNearbyService,updateServiceProvider,getHomeServiceHistory,submitTicketRating,cancelTicket,getNearbyHomeServices,createServiceProvider,addTicketBilling,createServiceTicket,getProviderTickets,updateTicketStatus,getServiceProviderByMobile } from '../controllers/serviceController.js';
+import { getNearbyService,updateServiceProvider,getHomeServiceHistory,submitTicketRating,cancelTicket,createServiceProvider,addTicketBilling,createServiceTicket,getProviderTickets,updateTicketStatus,getServiceProviderByMobile } from '../controllers/serviceController.js';
 
 const serviceRouter = new Hono();
 
 
 serviceRouter.post('/service', getNearbyService);
-serviceRouter.post('/home-services', getNearbyHomeServices);
+
 
 
 
