@@ -21,6 +21,9 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
           script: |
+            set -e
+            echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u MartinRithik14 --password-stdin
+
             IMAGE="ghcr.io/zhini-co-in/zhini:${{ github.event.inputs.image_tag }}"
             echo "Pulling Docker image: $IMAGE"
             docker pull "$IMAGE"
