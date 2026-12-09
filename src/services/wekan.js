@@ -206,3 +206,123 @@ export const moveCardToList = async (boardId, currentListId, cardId, newListId, 
   console.log(`✅ Moved Card ${cardId} to List ${newListId}`);
   return true;
 };
+
+
+
+export const getOrCreateAppFeedbackBoard = async () => {
+  const baseUrl = process.env.WEKAN_BASE_URL || "http://localhost:8080";
+  const headers = await getWekanAuthHeaders();
+  const userId = headers["X-User-Id"];
+  const targetBoardTitle = "App Feedback";
+
+  // 1. Check existing boards owned by/accessible to admin
+  const boardsRes = await fetch(`${baseUrl}/api/users/${userId}/boards`, { headers });
+  if (boardsRes.ok) {
+    const boards = await boardsRes.json();
+    const existingBoard = boards.find((b) => b.title === targetBoardTitle);
+
+    if (existingBoard) {
+      const boardId = existingBoard._id || existingBoard.id;
+      const listsRes = await fetch(`${baseUrl}/api/boards/${boardId}/lists`, { headers });
+      if (listsRes.ok) {
+        const lists = await listsRes.json();
+        const targetList = lists.find((l) => l.title === "New") || lists[0];
+        return {
+          boardId,
+          listId: targetList?._id || targetList?.id,
+        };
+      }
+    }
+  }
+
+  // 2. Create board if it does not exist
+  const createBoardRes = await fetch(`${baseUrl}/api/boards`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      title: targetBoardTitle,
+      owner: userId,
+      isAdmin: true,
+      permission: "private",
+    }),
+  });
+
+  if (!createBoardRes.ok) {
+    const errText = await createBoardRes.text();
+    throw new Error(`Failed to create App Feedback board (${createBoardRes.status}): ${errText}`);
+  }
+
+  const newBoard = await createBoardRes.json();
+  const boardId = newBoard._id || newBoard.id;
+
+  // 3. Create the 3 standard columns: "New", "In Review", "Done"
+  const defaultLists = ["New", "In Review", "Done"];
+  let defaultNewListId = null;
+
+  for (const listTitle of defaultLists) {
+    const listRes = await fetch(`${baseUrl}/api/boards/${boardId}/lists`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: listTitle }),
+    });
+
+    if (listRes.ok) {
+      const listData = await listRes.json();
+      if (listTitle === "New") {
+        defaultNewListId = listData._id || listData.id;
+      }
+    }
+  }
+
+  return {
+    boardId,
+    listId: defaultNewListId,
+  };
+};
+
+/**
+ * Creates a card in the Default swimlane of the specified list on the App Feedback board.
+ */
+export const createAppFeedbackCard = async (boardId, listId, { name, phone, feedback }) => {
+  const baseUrl = process.env.WEKAN_BASE_URL || "http://localhost:8080";
+  const headers = await getWekanAuthHeaders();
+  const userId = headers["X-User-Id"];
+
+  // Fetch the default swimlane
+  const swimlanesRes = await fetch(`${baseUrl}/api/boards/${boardId}/swimlanes`, { headers });
+  if (!swimlanesRes.ok) {
+    const errText = await swimlanesRes.text();
+    throw new Error(`Failed to fetch swimlanes (${swimlanesRes.status}): ${errText}`);
+  }
+
+  const swimlanes = await swimlanesRes.json();
+  const defaultSwimlane = swimlanes.find((s) => s.title === "Default" || s.type === "default") || swimlanes[0];
+
+  if (!defaultSwimlane) {
+    throw new Error("Could not find a valid swimlane on the App Feedback board.");
+  }
+
+  const swimlaneId = String(defaultSwimlane._id || defaultSwimlane.id);
+
+  const cardPayload = {
+    title: `${name} (${phone})`,
+    description: `User: ${name}\nPhone: ${phone}\nSubmitted At: ${new Date().toLocaleString()}\n\nFeedback:\n${feedback}`,
+    authorId: userId,
+    userId: userId,
+    swimlaneId: swimlaneId,
+  };
+
+  const res = await fetch(`${baseUrl}/api/boards/${boardId}/lists/${listId}/cards`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(cardPayload),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed to create feedback card (${res.status}): ${errText}`);
+  }
+
+  const card = await res.json();
+  return card._id || card.id;
+};
