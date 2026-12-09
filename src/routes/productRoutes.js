@@ -1,10 +1,11 @@
 import { Hono } from 'hono';
-import { createHome,getBanners,getTemplate,commonDelete,deleteAccount,shiftDevices,syncUserSession,createProductSubmission,getSubmissionByMobile,AIassist,addMember,updateEntity } from '../controllers/productController.js';
+import { createHome,submitAppFeedback,getBanners,getTemplate,commonDelete,deleteAccount,shiftDevices,syncUserSession,createProductSubmission,getSubmissionByMobile,AIassist,addMember,updateEntity } from '../controllers/productController.js';
 
 const productRouter = new Hono();
 
 // POST endpoint mapping
 productRouter.post('/home', createHome);
+
 productRouter.get('/banners', getBanners);
 productRouter.get('/template/:id', getTemplate);
 
@@ -22,5 +23,7 @@ productRouter.post('/member', addMember);
 productRouter.get('/search', getSubmissionByMobile);
 
 productRouter.post('/ai', AIassist);
+
+productRouter.post('/feedback', submitAppFeedback);
 
 export default productRouter;

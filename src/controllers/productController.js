@@ -4,6 +4,7 @@ import { GoogleGenAI } from "@google/genai";
 import { uploadToR2 } from "../services/r2.service.js";
 import { S3Client, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { verifyFirebaseToken } from '../utils/firebase.js';
+import { getOrCreateAppFeedbackBoard, createAppFeedbackCard } from "../services/wekan.js";
 import crypto from 'crypto';
 
 
@@ -1056,58 +1057,27 @@ export const commonDelete = async (c) => {
 
 
 
-// Configure S3 client using your Docker container's environment variables
-const r2Client = new S3Client({
-  region: "auto",
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID || "",
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY || "",
-  },
-});
-
-const deleteFileFromR2 = async (fileUrl) => {
-  try {
-    if (!fileUrl || typeof fileUrl !== "string") return;
-
-    // Example URL: https://pub-bcd59b3c799e4d68bec4dd8e74a4b91f.r2.dev/homes/123/product-images/abc.jpg
-    // Extracted key: homes/123/product-images/abc.jpg
-    const parsedUrl = new URL(fileUrl);
-    const key = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
-
-    if (!key) return;
-
-    await r2Client.send(
-      new DeleteObjectCommand({
-        Bucket: process.env.R2_BUCKET_NAME || "zhini-prod",
-        Key: key,
-      })
-    );
-  } catch (err) {
-    console.warn(`⚠️ Failed to remove R2 object (${fileUrl}):`, err.message);
-  }
-};
-
 export const deleteAccount = async (c) => {
   try {
-    // 🛡️ 1. Extract verified mobile strictly from authenticated token/context
+    // 1. Extract verified mobile strictly from authenticated token/context
     const authUser = c.get("user");
     const rawMobile = authUser?.mobile || authUser?.phone_number || authUser?.UserInfo?.phoneNo || "";
     const cleanMobile = String(rawMobile).replace(/\D/g, "").slice(-10);
 
     if (cleanMobile.length !== 10) {
-      return c.json({ success: false, message: "Unauthorized: Invalid or missing phone number." }, 401);
+      return c.json({
+        success: false,
+        message: "Unauthorized: Invalid or missing phone number."
+      }, 401);
     }
 
     const summary = await withDatabase(mongoUri, async (db) => {
-      const users = db.collection("users");
-      const homes = db.collection("homes");
-      const devices = db.collection("devices");
-      const rooms = db.collection("rooms");
-      const queue = db.collection("notification_queue");
+      const usersCol = db.collection("users");
+      const deletedUsersCol = db.collection("deleted-users");
+      const homesCol = db.collection("homes");
 
-      // Locate user profile
-      const user = await users.findOne({
+      // 2. Locate user profile across standard formats
+      const user = await usersCol.findOne({
         $or: [
           { mobile: cleanMobile },
           { mobile: `+91${cleanMobile}` },
@@ -1116,140 +1086,83 @@ export const deleteAccount = async (c) => {
         ]
       });
 
-      // Build all possible references representing this user
-      const memberRefs = [
-        cleanMobile,
-        `+91${cleanMobile}`,
-        ...(user ? [user._id, String(user._id)] : [])
+      if (!user) {
+        throw new Error("USER_NOT_FOUND");
+      }
+
+      const originalUserId = user._id;
+      const originalUserIdStr = originalUserId ? originalUserId.toString() : null;
+
+      // 3. Prepare archival document
+      const { _id, ...userData } = user;
+
+      const archivedRecord = {
+        _id: new ObjectId(),
+        originalUserId: originalUserId,
+        originalUserIdStr: originalUserIdStr,
+        mobile: cleanMobile,
+        ...userData,
+        archivedAt: new Date(),
+        archiveReason: "USER_ACCOUNT_DELETION"
+      };
+
+      // 4. Insert into deleted-users collection
+      await deletedUsersCol.insertOne(archivedRecord);
+
+      // 5. Remove member references from homes (using ObjectId & string representations)
+      const userObjectRef = ObjectId.isValid(originalUserId) ? new ObjectId(originalUserId) : null;
+      const memberRefsToRemove = [
+        ...(userObjectRef ? [userObjectRef] : []),
+        ...(originalUserIdStr ? [originalUserIdStr] : [])
       ];
 
-      const isMe = (m) => memberRefs.some((r) => String(r) === String(m));
+      let homesUpdatedCount = 0;
 
-      // Find all homes where this user is a member or owner
-      const myHomes = await homes.find({
-        $or: [
-          { members: { $in: memberRefs } },
-          { memberIds: { $in: memberRefs } },
-          ...(user ? [{ ownerId: user._id }, { ownerId: String(user._id) }] : [])
-        ]
-      }).toArray();
-
-      let homesDeleted = 0;
-      let homesLeft = 0;
-      let devicesDeletedCount = 0;
-      const filesToDelete = [];
-
-      for (const home of myHomes) {
-        // Collect all distinct members from both array fields
-        const allMembers = [
-          ...(home.members || []),
-          ...(home.memberIds || [])
-        ];
-
-        const otherMembers = allMembers.filter((m) => !isMe(m));
-
-        // 👨‍👩‍👧‍👦 Scenario A: Home has other members -> Just remove the user
-        if (otherMembers.length > 0) {
-          await homes.updateOne(
-            { _id: home._id },
-            {
-              $pull: {
-                members: { $in: memberRefs },
-                memberIds: { $in: memberRefs }
-              }
+      if (memberRefsToRemove.length > 0) {
+        const homeUpdateResult = await homesCol.updateMany(
+          {
+            $or: [
+              { members: { $in: memberRefsToRemove } },
+              { memberIds: { $in: memberRefsToRemove } }
+            ]
+          },
+          {
+            $pull: {
+              members: { $in: memberRefsToRemove },
+              memberIds: { $in: memberRefsToRemove }
             }
-          );
-          homesLeft++;
-          continue;
-        }
-
-        // 💥 Scenario B: Solo owner/member -> Wipe the entire home tree
-        const homeKeys = [
-          home._id,
-          String(home._id),
-          ...(home.homeId ? [home.homeId, String(home.homeId)] : [])
-        ];
-
-        // 1. Fetch devices and gather R2 files to delete
-        const homeDevices = await devices
-          .find({ homeId: { $in: homeKeys } })
-          .project({ _id: 1, deviceId: 1, imageUrl: 1, warrantyUrl: 1, otherUrls: 1 })
-          .toArray();
-
-        const deviceKeys = [];
-        for (const dev of homeDevices) {
-          deviceKeys.push(dev._id, String(dev._id));
-          if (dev.deviceId) deviceKeys.push(dev.deviceId);
-
-          // Collect file links
-          if (dev.imageUrl) filesToDelete.push(dev.imageUrl);
-          if (dev.warrantyUrl) filesToDelete.push(dev.warrantyUrl);
-          if (Array.isArray(dev.otherUrls)) filesToDelete.push(...dev.otherUrls);
-        }
-
-        // 2. Remove pending notification jobs
-        if (deviceKeys.length > 0) {
-          await queue.deleteMany({ deviceId: { $in: deviceKeys } });
-        }
-
-        // 3. Purge collections
-        const devResult = await devices.deleteMany({ homeId: { $in: homeKeys } });
-        devicesDeletedCount += devResult.deletedCount || 0;
-
-        await rooms.deleteMany({ homeId: { $in: homeKeys } });
-        await homes.deleteOne({ _id: home._id });
-        homesDeleted++;
+          }
+        );
+        homesUpdatedCount = homeUpdateResult.modifiedCount || 0;
       }
 
-      // 4. Delete user record permanently
-      if (user) {
-        await users.deleteOne({ _id: user._id });
-      }
+      // 6. Delete strictly from active users collection
+      const deleteResult = await usersCol.deleteOne({ _id: originalUserId });
 
       return {
-        userDeleted: !!user,
-        homesDeleted,
-        homesLeft,
-        devicesDeleted: devicesDeletedCount,
-        filesPurged: filesToDelete.length,
-        filesList: filesToDelete
+        archived: true,
+        deletedCount: deleteResult.deletedCount,
+        originalUserId: originalUserIdStr,
+        homesDetached: homesUpdatedCount
       };
     });
 
-    // 🧹 Purge gathered files from Cloudflare R2 asynchronously
-    // Compatible with both Node.js (fire-and-forget) and Cloudflare Workers (executionCtx)
-    if (summary.filesList && summary.filesList.length > 0) {
-      const purgePromise = Promise.allSettled(
-        summary.filesList.map((url) => deleteFileFromR2(url))
-      ).then((results) => {
-        const failed = results.filter((r) => r.status === "rejected").length;
-        if (failed > 0) console.warn(`⚠️ ${failed} R2 file(s) failed deletion.`);
-      });
-
-      // If running inside Cloudflare Workers, use executionCtx; otherwise Node.js handles the background promise
-      try {
-        if (c.executionCtx && typeof c.executionCtx.waitUntil === "function") {
-          c.executionCtx.waitUntil(purgePromise);
-        }
-      } catch (_) {
-        // Node.js fallback: unhandled rejection caught in promise chain
-      }
-    }
-
     return c.json({
       success: true,
-      message: "User account and associated resources deleted successfully.",
-      data: {
-        userDeleted: summary.userDeleted,
-        homesDeleted: summary.homesDeleted,
-        homesLeft: summary.homesLeft,
-        devicesDeleted: summary.devicesDeleted,
-        filesPurged: summary.filesPurged
-      }
+      message: "User account deleted, archived, and detached from shared homes successfully.",
+      data: summary
     }, 200);
 
   } catch (error) {
     console.error("❌ Delete Account Controller Error:", error);
+
+    if (error.message === "USER_NOT_FOUND") {
+      return c.json({
+        success: false,
+        message: "User account not found."
+      }, 404);
+    }
+
     return c.json({
       success: false,
       message: "Failed to delete account.",
@@ -1257,7 +1170,6 @@ export const deleteAccount = async (c) => {
     }, 500);
   }
 };
-
 
 
 export const addMember = async (c) => {
@@ -2012,5 +1924,66 @@ export const shiftDevices = async (c) => {
     }
 
     return c.json({ success: false, message: "Internal Server Error", error: error.message }, 500);
+  }
+};
+
+
+export const submitAppFeedback = async (c) => {
+  try {
+    let body = {};
+    try {
+      body = await c.req.json();
+    } catch (_) {
+      body = await c.req.parseBody().catch(() => ({}));
+    }
+
+    const rawName = body.name || body.userName || "Guest";
+    const rawPhone = body.phone || body.cust_number || body.mobile || "";
+    const rawFeedback = body.feedback || body.message || body.notes || "";
+
+    const cleanValue = (val) => {
+      if (!val) return "";
+      const sanitized = String(val).trim();
+      const upper = sanitized.toUpperCase();
+      if (upper === "N/A" || upper === "UNDEFINED" || upper === "NULL") return "";
+      return sanitized;
+    };
+
+    const name = cleanValue(rawName);
+    const phone = cleanValue(rawPhone);
+    const feedback = cleanValue(rawFeedback);
+
+    if (!name || !phone || !feedback) {
+      return c.json({
+        success: false,
+        message: "Missing required fields: name, phone, and feedback are required.",
+      }, 400);
+    }
+
+    // 1. Retrieve or auto-provision the "App Feedback" board
+    const { boardId, listId } = await getOrCreateAppFeedbackBoard();
+
+    // 2. Create card in Wekan under the "New" list
+    const cardId = await createAppFeedbackCard(boardId, listId, {
+      name,
+      phone,
+      feedback,
+    });
+
+    return c.json({
+      success: true,
+      message: "Feedback submitted successfully.",
+      data: {
+        cardId,
+      },
+    }, 201);
+
+  } catch (error) {
+    console.error("❌ Submit App Feedback Controller Error:", error);
+    return c.json({
+      success: false,
+      message: "Failed to submit feedback.",
+      error: error.message,
+    }, 500);
   }
 };
