@@ -1059,13 +1059,12 @@ export const submitTicketRating = async (c) => {
 const STATUS_TO_WEKAN_LIST = {
   NEW: "New",
   ACCEPTED: "Accepted",
-  ON_THE_WAY: "On The Way",
-  PICKED_UP: "Picked Up",
+  REJECTED: "Rejected",
+  CANCELED: "Canceled",
+  CANCELLED: "Canceled", // Alias in case frontend sends double 'L'
   IN_PROGRESS: "In Progress",
-  ON_HOLD_PARTS: "On Hold (Parts)",
-  READY_FOR_DELIVERY: "Ready for Delivery",
+  WAITING_FOR_PARTS: "Waiting for Parts",
   COMPLETED: "Completed",
-  CANCELLED: "Cancelled",
 };
 
 const STATUS_NOTIFICATION_MAP = {
@@ -1073,36 +1072,164 @@ const STATUS_NOTIFICATION_MAP = {
     title: "Service Request Accepted! 🤝",
     body: (shop) => `${shop || "The service partner"} has accepted your repair booking.`,
   },
-  ON_THE_WAY: {
-    title: "Technician On The Way 🛵",
-    body: (shop) => `${shop || "The technician"} is heading to your address.`,
-  },
-  PICKED_UP: {
-    title: "Device Picked Up 📦",
-    body: () => "Your appliance was collected and is headed to the workshop.",
+  REJECTED: {
+    title: "Service Request Declined ❌",
+    body: (shop) => `${shop || "The service partner"} could not accept your request at this time.`,
   },
   IN_PROGRESS: {
     title: "Repair In Progress 🔧",
     body: () => "Diagnosis complete. Repair work has begun on your appliance.",
   },
-  ON_HOLD_PARTS: {
-    title: "Repair Temporarily On Hold ⏳",
-    body: () => "Work is paused while waiting for required spare parts to arrive.",
-  },
-  READY_FOR_DELIVERY: {
-    title: "Repair Complete! ✨",
-    body: () => "Your appliance has been serviced and is scheduled for return delivery.",
+  WAITING_FOR_PARTS: {
+    title: "Waiting for Spare Parts ⏳",
+    body: () => "Repair work is temporarily paused while waiting for required spare parts.",
   },
   COMPLETED: {
     title: "Service Completed ✅",
-    body: () => "Your device has been delivered. Thank you for choosing Zhini!",
+    body: () => "Your appliance service is complete. Thank you for choosing Zhini!",
+  },
+  CANCELED: {
+    title: "Service Canceled ❌",
+    body: () => "Your service ticket has been canceled.",
   },
   CANCELLED: {
-    title: "Service Cancelled ❌",
-    body: () => "Your service ticket has been cancelled.",
+    title: "Service Canceled ❌",
+    body: () => "Your service ticket has been canceled.",
   },
 };
 
+export const updateTicketStatus = async (c) => {
+  try {
+    let body = {};
+    try {
+      body = await c.req.json();
+    } catch (_) {
+      body = await c.req.parseBody();
+    }
+
+    const { ticketId, newStatus } = body;
+
+    if (!ticketId || !newStatus) {
+      return c.json({
+        success: false,
+        message: "Missing required fields: ticketId and newStatus are required."
+      }, 400);
+    }
+
+    const cleanTicketId = String(ticketId).trim();
+    // Normalize spaces/hyphens to underscores so "Waiting for Parts" or "waiting_for_parts" both work
+    const normalizedStatus = String(newStatus).trim().toUpperCase().replace(/[\s-]+/g, "_");
+    const targetListName = STATUS_TO_WEKAN_LIST[normalizedStatus];
+
+    if (!targetListName) {
+      return c.json({
+        success: false,
+        message: `Invalid status '${newStatus}'. Allowed statuses: ${Object.keys(STATUS_TO_WEKAN_LIST).join(", ")}`
+      }, 400);
+    }
+
+    // Standardize stored status to CANCELED if CANCELLED was passed
+    const canonicalStatus = normalizedStatus === "CANCELLED" ? "CANCELED" : normalizedStatus;
+
+    let customerMobile = null;
+    let assignedProviderMobile = null;
+    let providerShopName = "";
+
+    const updatedTicket = await withDatabase(mongoUri, async (db) => {
+      const wekanServiceCollection = db.collection("wekan-services");
+      const providerCollection = db.collection("service-providers");
+
+      // 1. Fetch current ticket document from MongoDB
+      const ticket = await wekanServiceCollection.findOne({ ticketId: cleanTicketId });
+      if (!ticket) {
+        throw new Error(`Ticket '${cleanTicketId}' not found in database.`);
+      }
+
+      customerMobile = ticket.customerDetails?.phone;
+      assignedProviderMobile = ticket.assignedTo;
+
+      let { boardId, cardId, listId: currentListId } = ticket.wekan;
+
+      // 2. Fetch Provider details to resolve list ID mapping and shop name
+      const provider = await providerCollection.findOne({ mobile: assignedProviderMobile });
+      providerShopName = provider?.shopName || provider?.name || "";
+      let newListId = provider?.wekanLists?.[targetListName];
+
+      // Fallback: If list mapping is missing on provider doc, provision and persist to DB
+      if (!newListId) {
+        const boardResult = await createProviderBoard(assignedProviderMobile);
+        boardId = boardResult.boardId;
+        newListId = boardResult.lists[targetListName];
+
+        if (provider) {
+          await providerCollection.updateOne(
+            { mobile: assignedProviderMobile },
+            {
+              $set: {
+                wekanBoardId: boardId,
+                wekanLists: boardResult.lists,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+      }
+
+      if (!newListId) {
+        throw new Error(`Target list '${targetListName}' could not be resolved on Wekan Board ${boardId}`);
+      }
+
+      // 3. Move card to the new list in Wekan
+      await moveCardToList(boardId, currentListId, cardId, newListId);
+
+      // 4. Update status and list context in MongoDB
+      const rawResult = await wekanServiceCollection.findOneAndUpdate(
+        { ticketId: cleanTicketId },
+        {
+          $set: {
+            status: canonicalStatus,
+            "wekan.boardId": boardId,
+            "wekan.listId": newListId,
+            updatedAt: new Date()
+          }
+        },
+        { returnDocument: "after" }
+      );
+
+      return rawResult?.value !== undefined ? rawResult.value : rawResult;
+    });
+
+    // 5. Non-blocking push notification dispatch to Customer
+    const statusMeta = STATUS_NOTIFICATION_MAP[canonicalStatus];
+    if (statusMeta && customerMobile) {
+      notifyUserByMobile(String(customerMobile).trim(), {
+        title: statusMeta.title,
+        body: statusMeta.body(providerShopName),
+        data: {
+          type: "TICKET_STATUS_UPDATE",
+          ticketId: cleanTicketId,
+          status: canonicalStatus,
+        },
+      })
+        .then(() => console.log(`📲 [FCM Dispatched] Status '${canonicalStatus}' alert sent to customer: ${customerMobile}`))
+        .catch((err) => console.error("⚠️ Customer FCM Dispatch Error:", err.message));
+    }
+
+    return c.json({
+      success: true,
+      message: `Ticket ${cleanTicketId} updated to '${canonicalStatus}' successfully.`,
+      data: updatedTicket
+    }, 200);
+
+  } catch (error) {
+    console.error("❌ Update Ticket Status Controller Error:", error);
+    return c.json({
+      success: false,
+      message: "Failed to update ticket status",
+      error: error.message
+    }, 500);
+  }
+};
 
 export const createServiceTicket = async (c) => {
   try {
@@ -1454,120 +1581,3 @@ export const getHomeServiceHistory = async (c) => {
   }
 };
 
-/**
- * 2. Update Ticket Status & Alert Customer
- */
-export const updateTicketStatus = async (c) => {
-  try {
-    let body = {};
-    try {
-      body = await c.req.json();
-    } catch (_) {
-      body = await c.req.parseBody();
-    }
-
-    const { ticketId, newStatus } = body;
-
-    if (!ticketId || !newStatus) {
-      return c.json({
-        success: false,
-        message: "Missing required fields: ticketId and newStatus are required."
-      }, 400);
-    }
-
-    const cleanTicketId = String(ticketId).trim();
-    const normalizedStatus = String(newStatus).trim().toUpperCase();
-    const targetListName = STATUS_TO_WEKAN_LIST[normalizedStatus];
-
-    if (!targetListName) {
-      return c.json({
-        success: false,
-        message: `Invalid status '${newStatus}'. Allowed statuses: ${Object.keys(STATUS_TO_WEKAN_LIST).join(", ")}`
-      }, 400);
-    }
-
-    let customerMobile = null;
-    let assignedProviderMobile = null;
-    let providerShopName = "";
-
-    const updatedTicket = await withDatabase(mongoUri, async (db) => {
-      const wekanServiceCollection = db.collection("wekan-services");
-      const providerCollection = db.collection("service-providers");
-
-      // 1. Fetch current ticket document from MongoDB
-      const ticket = await wekanServiceCollection.findOne({ ticketId: cleanTicketId });
-      if (!ticket) {
-        throw new Error(`Ticket '${cleanTicketId}' not found in database.`);
-      }
-
-      customerMobile = ticket.customerDetails?.phone;
-      assignedProviderMobile = ticket.assignedTo;
-
-      const { boardId, cardId, listId: currentListId } = ticket.wekan;
-
-      // 2. Fetch Provider details to resolve list ID mapping and shop name
-      let provider = await providerCollection.findOne({ mobile: assignedProviderMobile });
-      providerShopName = provider?.shopName || provider?.name || "";
-      let newListId = provider?.wekanLists?.[targetListName];
-
-      // Fallback: If list mapping is missing on provider doc, fetch board structure directly
-      if (!newListId) {
-        const boardResult = await createProviderBoard(assignedProviderMobile);
-        newListId = boardResult.lists[targetListName];
-      }
-
-      if (!newListId) {
-        throw new Error(`Target list '${targetListName}' could not be resolved on Wekan Board ${boardId}`);
-      }
-
-      // 3. Move card to the new list in Wekan
-      await moveCardToList(boardId, currentListId, cardId, newListId);
-
-      // 4. Update status and list context in MongoDB
-      const rawResult = await wekanServiceCollection.findOneAndUpdate(
-        { ticketId: cleanTicketId },
-        {
-          $set: {
-            status: normalizedStatus,
-            "wekan.listId": newListId,
-            updatedAt: new Date()
-          }
-        },
-        { returnDocument: "after" }
-      );
-
-      // Normalize driver v5+ vs v4 return
-      return rawResult?.value !== undefined ? rawResult.value : rawResult;
-    });
-
-    // 5. Non-blocking push notification dispatch to Customer
-    const statusMeta = STATUS_NOTIFICATION_MAP[normalizedStatus];
-    if (statusMeta && customerMobile) {
-      notifyUserByMobile(String(customerMobile).trim(), {
-        title: statusMeta.title,
-        body: statusMeta.body(providerShopName),
-        data: {
-          type: "TICKET_STATUS_UPDATE",
-          ticketId: cleanTicketId,
-          status: normalizedStatus,
-        },
-      })
-        .then(() => console.log(`📲 [FCM Dispatched] Status '${normalizedStatus}' alert sent to customer: ${customerMobile}`))
-        .catch((err) => console.error("⚠️ Customer FCM Dispatch Error:", err.message));
-    }
-
-    return c.json({
-      success: true,
-      message: `Ticket ${cleanTicketId} updated to '${normalizedStatus}' successfully.`,
-      data: updatedTicket
-    }, 200);
-
-  } catch (error) {
-    console.error("❌ Update Ticket Status Controller Error:", error);
-    return c.json({
-      success: false,
-      message: "Failed to update ticket status",
-      error: error.message
-    }, 500);
-  }
-};
