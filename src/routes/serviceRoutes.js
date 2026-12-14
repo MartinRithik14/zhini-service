@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { getNearbyService,updateServiceProvider,getHomeServiceHistory,submitTicketRating,cancelTicket,createServiceProvider,addTicketBilling,createServiceTicket,getProviderTickets,updateTicketStatus,getServiceProviderByMobile } from '../controllers/serviceController.js';
+import { getNearbyService,rejectServiceTicket,updateServiceProvider,getHomeServiceHistory,submitTicketRating,createServiceProvider,addTicketBilling,createServiceTicket,getProviderTickets,updateTicketStatus,getServiceProviderByMobile } from '../controllers/serviceController.js';
 
 const serviceRouter = new Hono();
 
@@ -15,10 +15,12 @@ serviceRouter.put("/update-provider", updateServiceProvider);
 serviceRouter.get('/provider', getServiceProviderByMobile);
 
 serviceRouter.post('/create-ticket', createServiceTicket);
+serviceRouter.post('/reject-ticket', rejectServiceTicket);
 serviceRouter.post('/provider-tickets', getProviderTickets);
 
+
 serviceRouter.put('/update-status', updateTicketStatus);
-serviceRouter.put('/cancel-ticket', cancelTicket);
+
 
 serviceRouter.post("/billing/:id", addTicketBilling);
 
