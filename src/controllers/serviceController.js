@@ -754,125 +754,6 @@ export const getProviderTickets = async (c) => {
 };
 
 
-export const cancelTicket = async (c) => {
-  try {
-    let body = {};
-    try {
-      body = await c.req.json();
-    } catch (_) {
-      body = await c.req.parseBody();
-    }
-
-    const { ticketId, customerMobile, reason } = body;
-
-    if (!ticketId) {
-      return c.json({
-        success: false,
-        message: "Missing required field: ticketId is required."
-      }, 400);
-    }
-
-    const cancelReason = (reason || "No cancellation reason provided.").trim();
-
-    const updatedTicket = await withDatabase(mongoUri, async (db) => {
-      const wekanServiceCollection = db.collection("wekan-services");
-      const providerCollection = db.collection("service-providers");
-
-      // 1. Fetch current ticket document from MongoDB
-      const ticket = await wekanServiceCollection.findOne({ ticketId: ticketId.trim() });
-      if (!ticket) {
-        throw new Error(`Ticket '${ticketId}' not found in database.`);
-      }
-
-      const { boardId, cardId } = ticket.wekan;
-      const assignedProviderMobile = ticket.assignedTo;
-      const finalCustomerMobile = customerMobile || ticket.customerMobile || ticket.customerPhone || "N/A";
-
-      // 2. Resolve "Canceled" List ID from Provider document
-      const provider = await providerCollection.findOne({ mobile: assignedProviderMobile });
-      let canceledListId = provider?.wekanLists?.["Canceled"] || provider?.wekanLists?.["Cancelled"];
-
-      // Fallback: Resolve list directly from Wekan if missing on provider doc
-      const baseUrl = process.env.WEKAN_BASE_URL || "http://wekan-app:8080";
-      const headers = await getWekanAuthHeaders();
-
-      if (!canceledListId) {
-        const listsRes = await fetch(`${baseUrl}/api/boards/${boardId}/lists`, {
-          method: "GET",
-          headers,
-        });
-
-        if (listsRes.ok) {
-          const lists = await listsRes.json();
-          const targetList = lists.find((l) =>
-            ["canceled", "cancelled"].includes(l.title?.trim().toLowerCase())
-          );
-          canceledListId = targetList?._id || targetList?.id;
-        }
-      }
-
-      if (!canceledListId) {
-        throw new Error(`"Canceled" list could not be resolved on Wekan Board ${boardId}`);
-      }
-
-      // 3. Construct updated description with customer number and reason
-      const cancelDescription = [
-        `❌ [STATUS]: CANCELED`,
-        `📞 Customer Mobile: ${finalCustomerMobile}`,
-        `📝 Reason: ${cancelReason}`,
-        `⏰ Cancelled At: ${new Date().toISOString()}`
-      ].join("\n");
-
-      // 4. Move card to Canceled list and update description in Wekan
-      const moveRes = await fetch(
-        `${baseUrl}/api/boards/${boardId}/lists/${canceledListId}/cards/${cardId}`,
-        {
-          method: "PUT",
-          headers,
-          body: JSON.stringify({
-            listId: canceledListId,
-            description: cancelDescription,
-          }),
-        }
-      );
-
-      if (!moveRes.ok) {
-        const errText = await moveRes.text();
-        throw new Error(`Wekan card update failed (${moveRes.status}): ${errText}`);
-      }
-
-      // 5. Update ticket status in MongoDB
-      const updateResult = await wekanServiceCollection.findOneAndUpdate(
-        { ticketId: ticketId.trim() },
-        {
-          $set: {
-            status: "CANCELED",
-            cancelReason,
-            "wekan.listId": canceledListId,
-            updatedAt: new Date()
-          }
-        },
-        { returnDocument: "after" }
-      );
-
-      return updateResult;
-    });
-
-    return c.json({
-      success: true,
-      message: `Ticket ${ticketId} canceled successfully.`,
-      data: updatedTicket
-    }, 200);
-
-  } catch (error) {
-    console.error("❌ Cancel Ticket Controller Error:", error);
-    return c.json({
-      success: false,
-      message: "Failed to cancel ticket",
-      error: error.message
-    }, 500);
-  }
-};
 
 export const addTicketBilling = async (c) => {
   try {
@@ -1230,6 +1111,183 @@ export const updateTicketStatus = async (c) => {
     }, 500);
   }
 };
+
+export const rejectServiceTicket = async (c) => {
+  try {
+    let body = {};
+    try {
+      body = await c.req.json();
+    } catch (_) {
+      body = await c.req.parseBody().catch(() => ({}));
+    }
+
+    const { ticketId, rejectedBy, reason } = body;
+
+    if (!ticketId || !rejectedBy) {
+      return c.json({
+        success: false,
+        message: "Missing required fields: ticketId and rejectedBy ('PROVIDER' or 'CUSTOMER') are required.",
+      }, 400);
+    }
+
+    const cleanTicketId = String(ticketId).trim();
+    const actorRole = String(rejectedBy).trim().toUpperCase();
+
+    if (actorRole !== "PROVIDER" && actorRole !== "CUSTOMER") {
+      return c.json({
+        success: false,
+        message: "Invalid 'rejectedBy' value. Must be either 'PROVIDER' or 'CUSTOMER'.",
+      }, 400);
+    }
+
+    const cleanReason = reason ? String(reason).trim() : "No reason provided";
+    const isProviderReject = actorRole === "PROVIDER";
+
+    // Provider -> "Rejected" list | Customer -> "Canceled" list
+    const targetListName = isProviderReject ? "Rejected" : "Canceled";
+    const finalStatus = isProviderReject ? "REJECTED" : "CANCELED";
+
+    let notificationTargetMobile = null;
+    let notificationPayload = null;
+
+    const result = await withDatabase(mongoUri, async (db) => {
+      const wekanServiceCollection = db.collection("wekan-services");
+      const providerCollection = db.collection("service-providers");
+      const rejectedServicesCollection = db.collection("rejected-services");
+
+      // 1. Fetch active ticket
+      const ticket = await wekanServiceCollection.findOne({ ticketId: cleanTicketId });
+      if (!ticket) {
+        throw new Error(`Ticket '${cleanTicketId}' not found.`);
+      }
+
+      if (ticket.status === "REJECTED" || ticket.status === "CANCELED" || ticket.status === "COMPLETED") {
+        throw new Error(`Ticket '${cleanTicketId}' is already closed with status '${ticket.status}'.`);
+      }
+
+      const customerName = ticket.customerDetails?.name || "Customer";
+      const customerMobile = String(ticket.customerDetails?.phone || "").trim();
+      const providerMobile = String(ticket.assignedTo || "").trim();
+
+      // 2. Fetch provider for Wekan list mapping & shop name
+      const provider = await providerCollection.findOne({ mobile: providerMobile });
+      const providerName = provider?.shopName || provider?.name || "Service Provider";
+
+      const { boardId, cardId, listId: currentListId } = ticket.wekan || {};
+      const targetListId = provider?.wekanLists?.[targetListName];
+
+      if (!boardId || !cardId || !targetListId) {
+        throw new Error(`Missing Wekan mapping for board '${boardId}' or list '${targetListName}'.`);
+      }
+
+      // 3. Move Wekan card to "Rejected" or "Canceled"
+      await moveCardToList(boardId, currentListId, cardId, targetListId);
+
+      const rejectedAt = new Date();
+
+      // 4. Build directional audit record for 'rejected-services'
+      const rejectedByInfo = isProviderReject
+        ? { role: "PROVIDER", mobile: providerMobile, name: providerName }
+        : { role: "CUSTOMER", mobile: customerMobile, name: customerName };
+
+      const rejectedTargetInfo = isProviderReject
+        ? { role: "CUSTOMER", mobile: customerMobile, name: customerName }
+        : { role: "PROVIDER", mobile: providerMobile, name: providerName };
+
+      const rejectionArchiveDoc = {
+        ticketId: cleanTicketId,
+        homeId: ticket.homeId || null,
+        homeIdStr: ticket.homeIdStr || null,
+        status: finalStatus,
+        rejectedBy: rejectedByInfo,
+        rejectedTarget: rejectedTargetInfo,
+        reason: cleanReason,
+        customerDetails: ticket.customerDetails,
+        serviceDetails: ticket.serviceDetails,
+        wekan: {
+          boardId,
+          cardId,
+          previousListId: currentListId,
+          listId: targetListId,
+        },
+        rejectedAt,
+      };
+
+      await rejectedServicesCollection.insertOne(rejectionArchiveDoc);
+
+      // 5. Preserve history in 'wekan-services' with updated status & rejection metadata
+      const rawUpdated = await wekanServiceCollection.findOneAndUpdate(
+        { ticketId: cleanTicketId },
+        {
+          $set: {
+            status: finalStatus,
+            "wekan.listId": targetListId,
+            rejectionDetails: {
+              rejectedBy: actorRole,
+              reason: cleanReason,
+              rejectedAt,
+            },
+            updatedAt: rejectedAt,
+          },
+        },
+        { returnDocument: "after" }
+      );
+
+      // 6. Prepare FCM notification for the opposite party
+      if (isProviderReject && customerMobile) {
+        notificationTargetMobile = customerMobile;
+        notificationPayload = {
+          title: "Service Request Declined ❌",
+          body: `${providerName} could not accept your request${reason ? `: ${cleanReason}` : "."}`,
+          data: {
+            type: "TICKET_REJECTED",
+            ticketId: cleanTicketId,
+            status: finalStatus,
+          },
+        };
+      } else if (!isProviderReject && providerMobile) {
+        notificationTargetMobile = providerMobile;
+        notificationPayload = {
+          title: "Service Request Canceled ❌",
+          body: `${customerName} canceled their service request${reason ? `: ${cleanReason}` : "."}`,
+          data: {
+            type: "TICKET_CANCELED",
+            ticketId: cleanTicketId,
+            status: finalStatus,
+          },
+        };
+      }
+
+      return {
+        ticket: rawUpdated?.value !== undefined ? rawUpdated.value : rawUpdated,
+        rejectionRecord: rejectionArchiveDoc,
+      };
+    });
+
+    // 7. Non-blocking push notification dispatch
+    if (notificationTargetMobile && notificationPayload) {
+      notifyUserByMobile(notificationTargetMobile, notificationPayload)
+        .then(() => console.log(`📲 [FCM Dispatched] '${finalStatus}' alert sent to ${notificationTargetMobile}`))
+        .catch((err) => console.error("⚠️ Rejection FCM Dispatch Error:", err.message));
+    }
+
+    return c.json({
+      success: true,
+      message: `Ticket ${cleanTicketId} marked as ${finalStatus} and archived in rejected-services.`,
+      data: result,
+    }, 200);
+
+  } catch (error) {
+    console.error("❌ Reject Service Ticket Controller Error:", error);
+    return c.json({
+      success: false,
+      message: "Failed to process ticket rejection",
+      error: error.message,
+    }, 500);
+  }
+};
+
+
 
 export const createServiceTicket = async (c) => {
   try {
