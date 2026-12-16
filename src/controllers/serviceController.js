@@ -1305,6 +1305,10 @@ export const createServiceTicket = async (c) => {
     const providerMobile = body.providerMobile;
     const homeId = body.homeId || body.home_id || null;
 
+    // Optional coordinates if sent directly in request payload
+    const rawLat = body.lat ?? body.latitude ?? body.location?.lat ?? null;
+    const rawLng = body.lng ?? body.longitude ?? body.location?.lng ?? null;
+
     const rawAvailableTime = body.availableTime || body.preferredTime || body.timeSlot;
     const availableTime = rawAvailableTime ? String(rawAvailableTime).trim() : "Flexible / Not specified";
 
@@ -1332,24 +1336,63 @@ export const createServiceTicket = async (c) => {
       targetHomeIdStr = String(homeId).trim();
     }
 
+    // Helper to extract lat/lng regardless of schema shape (flat fields or GeoJSON)
+    const extractCoordinates = (homeDoc) => {
+      if (!homeDoc) return { lat: null, lng: null };
+
+      const lat =
+        homeDoc.lat ??
+        homeDoc.latitude ??
+        homeDoc.location?.lat ??
+        homeDoc.location?.latitude ??
+        (Array.isArray(homeDoc.location?.coordinates) ? homeDoc.location.coordinates[1] : null);
+
+      const lng =
+        homeDoc.lng ??
+        homeDoc.longitude ??
+        homeDoc.location?.lng ??
+        homeDoc.location?.longitude ??
+        (Array.isArray(homeDoc.location?.coordinates) ? homeDoc.location.coordinates[0] : null);
+
+      return {
+        lat: lat !== null && lat !== undefined && lat !== "" ? Number(lat) : null,
+        lng: lng !== null && lng !== undefined && lng !== "" ? Number(lng) : null,
+      };
+    };
+
     const ticketResult = await withDatabase(mongoUri, async (db) => {
       const providerCollection = db.collection("service-providers");
       const wekanServiceCollection = db.collection("wekan-services");
       const homesCollection = db.collection("homes");
 
-      // Verify or auto-resolve home if homeId wasn't passed directly
-      if (!targetHomeObjectId && cleanAddress) {
-        const foundHome = await homesCollection.findOne({
+      // Fetch Home document to resolve homeId and/or coordinates
+      let foundHome = null;
+
+      if (targetHomeObjectId) {
+        foundHome = await homesCollection.findOne({ _id: targetHomeObjectId });
+      } else if (targetHomeIdStr) {
+        foundHome = await homesCollection.findOne({
+          $or: [{ _id: targetHomeIdStr }, { homeId: targetHomeIdStr }],
+        });
+      }
+
+      if (!foundHome && cleanAddress) {
+        foundHome = await homesCollection.findOne({
           $or: [
             { address: cleanAddress },
-            { mobile: cleanCustomerMobile }
-          ]
+            { mobile: cleanCustomerMobile },
+          ],
         });
         if (foundHome) {
           targetHomeObjectId = foundHome._id;
           targetHomeIdStr = foundHome._id.toString();
         }
       }
+
+      // Resolve coordinates: prefer explicit payload values, fallback to homes collection
+      const homeCoords = extractCoordinates(foundHome);
+      const finalLat = rawLat !== null && rawLat !== "" ? Number(rawLat) : homeCoords.lat;
+      const finalLng = rawLng !== null && rawLng !== "" ? Number(rawLng) : homeCoords.lng;
 
       // 1. Fetch Provider record to get board context
       let provider = await providerCollection.findOne({ mobile: cleanProviderMobile });
@@ -1371,16 +1414,19 @@ export const createServiceTicket = async (c) => {
               $set: {
                 wekanBoardId: boardId,
                 wekanLists: boardResult.lists,
-                updatedAt: new Date()
-              }
+                updatedAt: new Date(),
+              },
             }
           );
         }
       }
 
       // 3. Format details and create card in Wekan
+      const hasCoords = finalLat !== null && finalLng !== null && !Number.isNaN(finalLat) && !Number.isNaN(finalLng);
+      const mapLine = hasCoords ? `\nLocation: https://maps.google.com/?q=${finalLat},${finalLng}` : "";
+
       const cardTitle = `Ticket: ${cleanCustomerName} (${cleanCustomerMobile})`;
-      const cardDescription = `Home ID: ${targetHomeIdStr || "N/A"}\nCustomer Name: ${cleanCustomerName}\nCustomer Phone: ${cleanCustomerMobile}\nAddress: ${cleanAddress}\nAvailable Time: ${availableTime}\nDescription: ${cleanDescription}`;
+      const cardDescription = `Home ID: ${targetHomeIdStr || "N/A"}\nCustomer Name: ${cleanCustomerName}\nCustomer Phone: ${cleanCustomerMobile}\nAddress: ${cleanAddress}${mapLine}\nAvailable Time: ${availableTime}\nDescription: ${cleanDescription}`;
 
       const cardId = await createServiceCard(boardId, newListId, {
         title: cardTitle,
@@ -1388,7 +1434,7 @@ export const createServiceTicket = async (c) => {
         customerPhone: cleanCustomerMobile,
       });
 
-      // 4. Save ticket document with explicit homeId anchors
+      // 4. Save ticket document with explicit homeId anchors & coordinates
       const ticketRecord = {
         ticketId: `TICK-${Date.now()}`,
         homeId: targetHomeObjectId || targetHomeIdStr || null,
@@ -1398,6 +1444,8 @@ export const createServiceTicket = async (c) => {
           name: cleanCustomerName,
           phone: cleanCustomerMobile,
           address: cleanAddress,
+          lat: !Number.isNaN(finalLat) ? finalLat : null,
+          lng: !Number.isNaN(finalLng) ? finalLng : null,
         },
         serviceDetails: {
           description: cleanDescription,
@@ -1427,6 +1475,8 @@ export const createServiceTicket = async (c) => {
         homeId: targetHomeIdStr || "",
         customerName: cleanCustomerName,
         customerPhone: cleanCustomerMobile,
+        lat: ticketResult.customerDetails.lat !== null ? String(ticketResult.customerDetails.lat) : "",
+        lng: ticketResult.customerDetails.lng !== null ? String(ticketResult.customerDetails.lng) : "",
       },
     })
       .then(() => console.log(`📲 [FCM Dispatched] Alert sent to provider: ${cleanProviderMobile}`))
