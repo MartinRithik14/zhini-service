@@ -1,98 +1,292 @@
-import Razorpay from "razorpay";
+import { withDatabase } from '../utils/config.js';
+import { ObjectId } from "mongodb";
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+import { uploadToR2 } from "../services/r2.service.js";
 
-export const createRentalOrder = async (c) => {
+const mongoUri = process.env.MONGODB_URI;
+
+
+
+export const publishRentalProduct = async (c) => {
   try {
-    const body = await c.req.json();
-    const { productId, pricingType, duration, startTime, endTime, handoverType, renterMobile } = body;
+    // 1. Parse multipart/form-data (all: true groups multiple files under the same "images" key into an array)
+    const contentType = (c.req.header("content-type") || "").toLowerCase();
+    const body = contentType.includes("multipart/form-data")
+      ? await c.req.parseBody({ all: true })
+      : await c.req.json().catch(() => ({}));
 
-    if (!productId || !pricingType || !duration || !renterMobile) {
-      return c.json({
-        success: false,
-        message: "Missing required fields: productId, pricingType, duration, and renterMobile.",
-      }, 400);
+    const {
+      homeId,
+      ownerMobile,
+      title,
+      description,
+      category,
+      condition,
+      size,
+      weightKg,
+      dailyRate,
+      hourlyRate,
+      depositAmount,
+      availableFrom,
+      availableTo,
+      handoverType, // "SELF_PICKUP" or "THIRD_PARTY_DELIVERY"
+      images: rawImages,
+    } = body;
+
+    // 2. Basic validations
+    if (!homeId || !title || !category) {
+      return c.json(
+        {
+          success: false,
+          message: "Missing required fields: homeId, title, and category are required.",
+        },
+        400
+      );
     }
 
-    const result = await withDatabase(mongoUri, async (db) => {
-      const productsCollection = db.collection("rental-products");
-      const bookingsCollection = db.collection("rental-bookings");
+    if (!ObjectId.isValid(homeId)) {
+      return c.json({ success: false, message: "Invalid homeId format." }, 400);
+    }
 
-      // 1. Fetch product to get the real price & deposit (never trust frontend amount)
-      const product = await productsCollection.findOne({ _id: new ObjectId(productId) });
-      if (!product) {
-        throw new Error("Product not found");
+    // 3. Normalize incoming images to an array and upload all to R2
+    const fileList = Array.isArray(rawImages) ? rawImages : rawImages ? [rawImages] : [];
+    const validFiles = fileList.filter((file) => file && typeof file !== "string" && file.name);
+
+    const uploadedUrls = await Promise.all(
+      validFiles.map((file) =>
+        uploadToR2(file, { homeId: String(homeId), folder: "rental-images" })
+      )
+    );
+    const images = uploadedUrls.filter(Boolean);
+
+    // 4. Fetch home location & save rental product
+    const savedProduct = await withDatabase(mongoUri, async (db) => {
+      const homesCol = db.collection("homes");
+      const rentalsCol = db.collection("rental-products");
+
+      const home = await homesCol.findOne({ _id: new ObjectId(homeId) });
+      if (!home) {
+        return { error: "Home not found for the given homeId.", status: 404 };
       }
 
-      // 2. Calculate pricing (safetyFee is 0 for now)
-      const rate = pricingType === "DAILY" ? Number(product.dailyRate) : Number(product.hourlyRate);
-      const rentAmount = rate * Number(duration);
-      const safetyFee = 0;
-      const depositAmount = Number(product.depositAmount || 0);
-      const totalAmount = rentAmount + safetyFee + depositAmount;
+      if (!home.location && (home.latitude == null || home.longitude == null)) {
+        return {
+          error: "This home does not have latitude/longitude saved yet.",
+          status: 400,
+        };
+      }
 
-      // 3. Create Order in Razorpay (amount must be in paise)
-      const receiptId = `RENT-${Date.now()}`;
-      const razorpayOrder = await razorpay.orders.create({
-        amount: Math.round(totalAmount * 100),
-        currency: "INR",
-        receipt: receiptId,
-        notes: {
-          productId: productId,
-          renterMobile: String(renterMobile).trim(),
-        },
-      });
+      const location =
+        home.location || {
+          type: "Point",
+          coordinates: [Number(home.longitude), Number(home.latitude)],
+        };
 
-      // 4. Save pending booking in MongoDB
-      const bookingRecord = {
-        bookingId: receiptId,
-        razorpayOrderId: razorpayOrder.id,
-        productId: new ObjectId(productId),
-        ownerMobile: product.ownerMobile,
-        renterMobile: String(renterMobile).trim(),
-        pricingType,
-        duration: Number(duration),
-        startTime,
-        endTime,
+      const now = new Date().toISOString();
+
+      const productDoc = {
+        homeId: home._id,
+        ownerId: home.ownerId || null,
+        ownerMobile: ownerMobile ? String(ownerMobile).trim() : null,
+        title: String(title).trim(),
+        description: description ? String(description).trim() : "",
+        category: String(category).trim(),
+        condition: condition ? String(condition).trim() : "Good",
+        size: size ? String(size).trim() : null,
+        weightKg: weightKg !== undefined && weightKg !== "" ? Number(weightKg) : null,
+        dailyRate: dailyRate !== undefined && dailyRate !== "" ? Number(dailyRate) : 0,
+        hourlyRate: hourlyRate !== undefined && hourlyRate !== "" ? Number(hourlyRate) : 0,
+        depositAmount: depositAmount !== undefined && depositAmount !== "" ? Number(depositAmount) : 0,
+        availableFrom: availableFrom || null,
+        availableTo: availableTo || null,
         handoverType: handoverType || "SELF_PICKUP",
-        pricing: {
-          rentAmount,
-          safetyFee,
-          depositAmount,
-          totalAmount,
-        },
-        paymentStatus: "PENDING",
-        bookingStatus: "PENDING_PAYMENT",
-        createdAt: new Date(),
-        updatedAt: new Date(),
+        images, // array of R2 URLs ready for mobile to load
+        location,
+        latitude: home.latitude ?? location.coordinates[1],
+        longitude: home.longitude ?? location.coordinates[0],
+        pincode: home.pincode || null,
+        isAvailable: true,
+        status: "ACTIVE",
+        createdAt: now,
+        updatedAt: now,
       };
 
-      await bookingsCollection.insertOne(bookingRecord);
-
-      return {
-        bookingId: receiptId,
-        orderId: razorpayOrder.id,
-        amount: razorpayOrder.amount, // in paise
-        currency: razorpayOrder.currency,
-        keyId: process.env.RAZORPAY_KEY_ID,
-      };
+      const result = await rentalsCol.insertOne(productDoc);
+      return { ...productDoc, _id: result.insertedId };
     });
 
-    return c.json({
-      success: true,
-      message: "Razorpay order created successfully.",
-      data: result,
-    }, 201);
+    if (savedProduct.error) {
+      return c.json(
+        { success: false, message: savedProduct.error },
+        savedProduct.status
+      );
+    }
 
+    return c.json(
+      {
+        success: true,
+        message: "Rental product published successfully.",
+        data: savedProduct,
+      },
+      201
+    );
   } catch (error) {
-    console.error("❌ Create Rental Order Error:", error);
-    return c.json({
-      success: false,
-      message: "Failed to create rental order",
-      error: error.message,
-    }, 500);
+    console.error("❌ Publish Rental Product Error:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to publish rental product.",
+        error: error.message,
+      },
+      500
+    );
+  }
+};
+
+
+
+export const getNearbyRentalProducts = async (c) => {
+  try {
+    const homeId = c.req.query("homeId");
+    const rawRadius = c.req.query("radiusKm") ?? c.req.query("range");
+
+    if (!homeId || !ObjectId.isValid(homeId)) {
+      return c.json(
+        { success: false, message: "A valid homeId query parameter is required." },
+        400
+      );
+    }
+
+    const parsedRadius = Number(rawRadius);
+    if (!rawRadius || isNaN(parsedRadius) || parsedRadius <= 0) {
+      return c.json(
+        { success: false, message: "A valid positive radiusKm query parameter is required." },
+        400
+      );
+    }
+
+    const radiusKm = Math.min(parsedRadius, 50); // max 50 km
+    const requesterHomeObjId = new ObjectId(homeId);
+
+    const result = await withDatabase(process.env.MONGODB_URI, async (db) => {
+      const homesCol = db.collection("homes");
+      const rentalsCol = db.collection("rental-products");
+
+      // 1. Get renter's location from homes
+      const requesterHome = await homesCol.findOne({ _id: requesterHomeObjId });
+      if (!requesterHome) {
+        return { error: "Home not found for the given homeId.", status: 404 };
+      }
+
+      const coordinates =
+        requesterHome.location?.coordinates ||
+        (requesterHome.longitude != null && requesterHome.latitude != null
+          ? [Number(requesterHome.longitude), Number(requesterHome.latitude)]
+          : null);
+
+      if (!coordinates || coordinates.length !== 2) {
+        return {
+          error: "This home does not have latitude/longitude saved yet.",
+          status: 400,
+        };
+      }
+
+      // 2. Find nearby products within radiusKm (excluding own home's items)
+      const products = await rentalsCol
+        .aggregate([
+          {
+            $geoNear: {
+              near: { type: "Point", coordinates },
+              distanceField: "distanceMeters",
+              maxDistance: radiusKm * 1000,
+              spherical: true,
+              query: {
+                homeId: { $ne: requesterHomeObjId },
+                isAvailable: true,
+                status: "ACTIVE",
+              },
+            },
+          },
+          {
+            $lookup: {
+              from: "users",
+              let: { oId: "$ownerId", oMobile: "$ownerMobile" },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $or: [
+                        { $and: [{ $ne: ["$$oId", null] }, { $eq: ["$_id", "$$oId"] }] },
+                        {
+                          $and: [
+                            { $ne: ["$$oMobile", null] },
+                            { $eq: ["$mobile", "$$oMobile"] },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
+                { $project: { _id: 0, name: 1, isVerified: 1 } },
+              ],
+              as: "ownerInfo",
+            },
+          },
+          {
+            $addFields: {
+              ownerDoc: { $arrayElemAt: ["$ownerInfo", 0] },
+            },
+          },
+          {
+            $project: {
+              title: 1,
+              description: { $ifNull: ["$description", ""] },
+              category: 1,
+              condition: 1,
+              size: 1,
+              weightKg: 1,
+              dailyRate: 1,
+              hourlyRate: 1,
+              depositAmount: 1,
+              availableFrom: 1,
+              availableTo: 1,
+              isAvailable: 1,
+              handoverType: 1,
+              images: 1,
+              pincode: 1,
+              distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] },
+              ownerName: { $ifNull: ["$ownerDoc.name", "Unknown"] },
+              ownerIsVerified: { $ifNull: ["$ownerDoc.isVerified", false] },
+            },
+          },
+        ])
+        .toArray();
+
+      return { products };
+    });
+
+    if (result.error) {
+      return c.json({ success: false, message: result.error }, result.status);
+    }
+
+    return c.json(
+      {
+        success: true,
+        count: result.products.length,
+        radiusKm,
+        data: result.products,
+      },
+      200
+    );
+  } catch (error) {
+    console.error("❌ Get Nearby Rental Products Error:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to fetch nearby rental products.",
+        error: error.message,
+      },
+      500
+    );
   }
 };

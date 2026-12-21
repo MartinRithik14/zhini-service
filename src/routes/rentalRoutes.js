@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
-import {  createRentalOrder} from '../controllers/rentalController.js';
+import { publishRentalProduct,getNearbyRentalProducts} from '../controllers/rentalController.js';
 
 const rentalRoutes = new Hono();
 
 
-rentalRoutes.post('/orders', createRentalOrder);
 
+rentalRoutes.post('/product', publishRentalProduct);
+rentalRoutes.get('/nearby', getNearbyRentalProducts);
 
 
 export default rentalRoutes;
