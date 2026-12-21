@@ -2,7 +2,6 @@ import { withDatabase } from '../utils/config.js';
 import { ObjectId } from "mongodb";
 import { GoogleGenAI } from "@google/genai";
 import { uploadToR2 } from "../services/r2.service.js";
-import { S3Client, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { verifyFirebaseToken } from '../utils/firebase.js';
 import { getOrCreateAppFeedbackBoard, createAppFeedbackCard } from "../services/wekan.js";
 import crypto from 'crypto';
@@ -217,7 +216,40 @@ export const createHome = async (c) => {
       c.req.header("Authorization")?.replace(/^Bearer\s+/i, "");
     const headerDeviceId = c.req.header("x-device-id");
 
-    const body = await c.req.json().catch(async () => await c.req.parseBody());
+    const contentType = (c.req.header("content-type") || "").toLowerCase();
+    let body = {};
+
+    if (
+      contentType.includes("multipart/form-data") ||
+      contentType.includes("application/x-www-form-urlencoded")
+    ) {
+      body = await c.req.parseBody();
+    } else if (contentType.includes("application/json")) {
+      body = await c.req.json().catch(() => ({}));
+    } else {
+      // Fallback if Postman/mobile sent a raw JSON body without setting Content-Type
+      const rawText = await c.req.text().catch(() => "");
+      if (rawText) {
+        try {
+          body = JSON.parse(rawText);
+        } catch {
+          body = {};
+        }
+      }
+    }
+
+    // Safely parse JSON strings if sent alongside files via multipart/form-data
+    const parseIfJson = (val) => {
+      if (typeof val === "string") {
+        try {
+          return JSON.parse(val);
+        } catch {
+          return val;
+        }
+      }
+      return val;
+    };
+
     const {
       name,
       mobile,
@@ -228,11 +260,14 @@ export const createHome = async (c) => {
       longitude,
       lat,
       lng,
-      location,
-      UserInfo,
-      PlatformInfo,
-      AppInfo
+      addressProof,
+      aadhaarProof
     } = body;
+
+    const location = parseIfJson(body.location);
+    const UserInfo = parseIfJson(body.UserInfo);
+    const PlatformInfo = parseIfJson(body.PlatformInfo);
+    const AppInfo = parseIfJson(body.AppInfo);
 
     const rawMobile = mobile || UserInfo?.phoneNo || UserInfo?.mobile;
     const incomingDevice = PlatformInfo?.devices?.[0] || PlatformInfo?.device;
@@ -268,6 +303,22 @@ export const createHome = async (c) => {
     const cleanPincode = (pincode || "").toString().trim();
     const numMobile = Number(cleanMobile);
 
+    // Optional Proof Uploads (Address Proof & Aadhaar Proof) to R2
+    const addressProofUploadTask =
+      addressProof && typeof addressProof !== "string" && addressProof.name
+        ? uploadToR2(addressProof, { folder: `user-proofs/${cleanMobile}` })
+        : Promise.resolve(null);
+
+    const aadhaarProofUploadTask =
+      aadhaarProof && typeof aadhaarProof !== "string" && aadhaarProof.name
+        ? uploadToR2(aadhaarProof, { folder: `user-proofs/${cleanMobile}` })
+        : Promise.resolve(null);
+
+    const [uploadedAddressProofUrl, uploadedAadhaarProofUrl] = await Promise.all([
+      addressProofUploadTask,
+      aadhaarProofUploadTask
+    ]);
+
     // Coordinate Parsing (GeoJSON standard: [longitude, latitude])
     const rawLatitude = latitude ?? lat ?? location?.coordinates?.[1] ?? location?.lat;
     const rawLongitude = longitude ?? lng ?? location?.coordinates?.[0] ?? location?.lng;
@@ -281,9 +332,9 @@ export const createHome = async (c) => {
 
     const locationData = hasValidCoords
       ? {
-          type: "Point",
-          coordinates: [parsedLng, parsedLat]
-        }
+        type: "Point",
+        coordinates: [parsedLng, parsedLat]
+      }
       : null;
 
     const result = await withDatabase(process.env.MONGODB_URI, async (db) => {
@@ -351,6 +402,20 @@ export const createHome = async (c) => {
         "UserInfo.role": userDoc?.["UserInfo.role"] || userDoc?.UserInfo?.role || UserInfo?.role || "user"
       };
 
+      // Attach uploaded proof URLs only if newly provided
+      if (uploadedAddressProofUrl) {
+        setFields.addressProofUrl = uploadedAddressProofUrl;
+      }
+      if (uploadedAadhaarProofUrl) {
+        setFields.aadhaarProofUrl = uploadedAadhaarProofUrl;
+      }
+
+      // Check combined proof count (newly uploaded + already saved) to toggle isVerified
+      const finalAddressProofUrl = uploadedAddressProofUrl || userDoc?.addressProofUrl || null;
+      const finalAadhaarProofUrl = uploadedAadhaarProofUrl || userDoc?.aadhaarProofUrl || null;
+      const isVerified = Boolean(finalAddressProofUrl && finalAadhaarProofUrl);
+      setFields.isVerified = isVerified;
+
       if (AppInfo) {
         setFields.AppInfo = AppInfo;
       }
@@ -398,7 +463,7 @@ export const createHome = async (c) => {
             }
           );
         }
-        return { homeId: existingHome._id.toString(), reused: true, userId };
+        return { homeId: existingHome._id.toString(), reused: true, userId, isVerified };
       }
 
       // 8. Create Home with Coordinates
@@ -416,7 +481,7 @@ export const createHome = async (c) => {
         updatedAt: now
       });
 
-      return { homeId: homeInsert.insertedId.toString(), reused: false, userId };
+      return { homeId: homeInsert.insertedId.toString(), reused: false, userId, isVerified };
     });
 
     return c.json({
@@ -424,7 +489,8 @@ export const createHome = async (c) => {
       message: result.reused ? "Existing home reused." : "Home created successfully.",
       data: {
         homeId: result.homeId,
-        userId: result.userId
+        userId: result.userId,
+        isVerified: result.isVerified
       }
     }, result.reused ? 200 : 201);
 
@@ -433,6 +499,7 @@ export const createHome = async (c) => {
     return c.json({ success: false, message: "Internal Server Error", error: error.message }, 500);
   }
 };
+
 
 export const updateEntity = async (c) => {
   try {
@@ -805,10 +872,10 @@ export const createProductSubmission = async (c) => {
     const othersUploadTask =
       otherFiles.length > 0
         ? Promise.all(
-            otherFiles.map((f) =>
-              uploadToR2(f, { homeId: cleanHomeId, folder: "others" })
-            )
+          otherFiles.map((f) =>
+            uploadToR2(f, { homeId: cleanHomeId, folder: "others" })
           )
+        )
         : Promise.resolve([]);
 
     const [imageUrl, warrantyUrl, otherUrls] = await Promise.all([
@@ -1471,7 +1538,7 @@ Return ONLY the raw JSON object, no markdown.`;
     }
 
     // Parse output safely
-   // Parse output safely
+    // Parse output safely
     const cleanedText = responseText.replace(/```json|```/g, "").trim();
     let parsedResult;
     try {
@@ -1684,6 +1751,14 @@ export const getSubmissionByMobile = async (c) => {
                 }
               }
             }
+          }
+        },
+        // Expose verification proofs cleanly at the top level of each home
+        {
+          $addFields: {
+            addressProofUrl: user.addressProofUrl || null,
+            aadhaarProofUrl: user.aadhaarProofUrl || null,
+            isVerified: user.isVerified || false
           }
         },
 

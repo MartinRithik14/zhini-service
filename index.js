@@ -9,6 +9,7 @@ import { startQueueRunner } from "./src/controllers/queueController.js";
 import { metricsMiddleware } from "./src/middleware/metrics.js";
 import { ensureAuditLogIndexes } from "./src/utils/auditLogger.js";
 import { auditHttpMiddleware } from "./src/middleware/audit.middleware.js";
+import { withDatabase } from './src/utils/config.js';
 import fs from 'fs';
 
 // 🔑 DYNAMIC SERVICE ACCOUNT INITIALIZATION
@@ -52,6 +53,9 @@ import productRouter from './src/routes/productRoutes.js';
 import serviceRouter from './src/routes/serviceRoutes.js';
 import crashRouter from './src/routes/crashRoutes.js';
 import metricsRoute from './src/routes/metricsRoute.js';
+import rentalRoutes from './src/routes/rentalRoutes.js';
+
+
 
 const app = new Hono();
 
@@ -90,11 +94,26 @@ app.use("*", async (c, next) => {
   return requireAuth(c, next);
 });
 
+// Run once on server startup to ensure required MongoDB indexes exist
+const ensureIndexes = async () => {
+  try {
+    await withDatabase(process.env.MONGODB_URI, async (db) => {
+      await db.collection("rental-products").createIndex({ location: "2dsphere" });
+    });
+    console.log("✅ MongoDB indexes ready (rental-products.location 2dsphere)");
+  } catch (err) {
+    console.error("❌ Failed to initialize MongoDB indexes:", err.message);
+  }
+};
+
+// Trigger once when app starts
+ensureIndexes();
+
 // Modular Routes
 app.route('/product', productRouter);
 app.route('/service', serviceRouter);
 app.route('/crash', crashRouter);
-
+app.route('/rental', rentalRoutes);
 // Prevent socket drops on missing routes
 app.notFound((c) => {
   return c.json({ success: false, message: `Route not found: ${c.req.url}` }, 404);
