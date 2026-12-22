@@ -254,6 +254,8 @@ export const getNearbyRentalProducts = async (c) => {
               handoverType: 1,
               images: 1,
               pincode: 1,
+              latitude: { $arrayElemAt: ["$location.coordinates", 1] },
+              longitude: { $arrayElemAt: ["$location.coordinates", 0] },
               distanceKm: { $round: [{ $divide: ["$distanceMeters", 1000] }, 2] },
               ownerName: { $ifNull: ["$ownerDoc.name", "Unknown"] },
               ownerIsVerified: { $ifNull: ["$ownerDoc.isVerified", false] },
@@ -284,6 +286,85 @@ export const getNearbyRentalProducts = async (c) => {
       {
         success: false,
         message: "Failed to fetch nearby rental products.",
+        error: error.message,
+      },
+      500
+    );
+  }
+};
+
+export const getMyRentalProducts = async (c) => {
+  try {
+    const rawMobile =
+      c.req.query("mobile") ||
+      c.req.query("ownerMobile") ||
+      c.req.header("x-user-phone") ||
+      "";
+
+    const cleanMobile = rawMobile.toString().trim();
+
+    if (!cleanMobile) {
+      return c.json(
+        { success: false, message: "mobile query parameter is required." },
+        400
+      );
+    }
+
+    const numMobile = Number(cleanMobile);
+
+    const products = await withDatabase(process.env.MONGODB_URI, async (db) => {
+      const rentalsCol = db.collection("rental-products");
+
+      return await rentalsCol
+        .find({
+          $or: [
+            { ownerMobile: cleanMobile },
+            ...(isNaN(numMobile) ? [] : [{ ownerMobile: numMobile }]),
+          ],
+        })
+        .sort({ createdAt: -1 })
+        .project({
+          homeId: 1,
+          ownerId: 1,
+          ownerMobile: 1,
+          title: 1,
+          description: { $ifNull: ["$description", ""] },
+          category: 1,
+          condition: 1,
+          size: 1,
+          weightKg: 1,
+          dailyRate: 1,
+          hourlyRate: 1,
+          depositAmount: 1,
+          availableFrom: 1,
+          availableTo: 1,
+          isAvailable: 1,
+          status: 1,
+          handoverType: 1,
+          images: 1,
+          pincode: 1,
+          latitude: { $arrayElemAt: ["$location.coordinates", 1] },
+          longitude: { $arrayElemAt: ["$location.coordinates", 0] },
+          createdAt: 1,
+          updatedAt: 1,
+        })
+        .toArray();
+    });
+
+    return c.json(
+      {
+        success: true,
+        count: products.length,
+        data: products,
+      },
+      200
+    );
+  } catch (error) {
+    console.error("❌ Get My Rental Products Error:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to fetch owner rental products.",
         error: error.message,
       },
       500
