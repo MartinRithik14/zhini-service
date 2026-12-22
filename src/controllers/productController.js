@@ -206,7 +206,53 @@ export const syncUserSession = async (c) => {
   }
 };
 
+const AADHAAR_GEMINI_MODEL = "gemini-3.5-flash-lite"; // cheaper & faster for simple extraction
 
+const extractAadhaarName = async (file) => {
+  const apiKey = process.env.GEMINI_MASTER_KEY;
+  if (!apiKey) {
+    throw new Error("Master Gemini API key is missing from environment variables.");
+  }
+
+  const arrayBuffer = await file.arrayBuffer();
+  const base64Data = Buffer.from(arrayBuffer).toString("base64");
+  const mimeType = file.type || "image/jpeg";
+
+  const promptText = `Look at this image and determine if it is an Indian Aadhaar card (front side showing the cardholder's name).
+
+Rules:
+- Do NOT extract, return, or reference the 12-digit Aadhaar number.
+- If the image IS a valid Aadhaar card and the name is readable, return:
+  {"isAadhaar": true, "aadhaarName": "Full Name Here"}
+- If the image is NOT an Aadhaar card (e.g., random photo, selfie, other document, or completely unreadable), return:
+  {"isAadhaar": false, "aadhaarName": null}
+
+Return ONLY the raw JSON object, no markdown.`;
+
+  const ai = new GoogleGenAI({ apiKey });
+  const response = await ai.models.generateContent({
+    model: AADHAAR_GEMINI_MODEL,
+    contents: [
+      {
+        inlineData: {
+          mimeType,
+          data: base64Data,
+        },
+      },
+      promptText,
+    ],
+    config: {
+      responseMimeType: "application/json",
+    },
+  });
+
+  const cleanedText = response.text.replace(/```json|```/g, "").trim();
+  try {
+    return JSON.parse(cleanedText);
+  } catch {
+    return { isAadhaar: false, aadhaarName: null };
+  }
+};
 
 export const createHome = async (c) => {
   try {
@@ -303,16 +349,33 @@ export const createHome = async (c) => {
     const cleanPincode = (pincode || "").toString().trim();
     const numMobile = Number(cleanMobile);
 
+    // 3b. Validate Aadhaar image with Gemini & extract aadhaarName BEFORE R2 upload
+    const hasAadhaarFile = aadhaarProof && typeof aadhaarProof !== "string" && aadhaarProof.name;
+    let extractedAadhaarName = null;
+
+    if (hasAadhaarFile) {
+      const aadhaarCheck = await extractAadhaarName(aadhaarProof);
+      if (!aadhaarCheck?.isAadhaar || !aadhaarCheck?.aadhaarName) {
+        return c.json(
+          {
+            success: false,
+            message: "Uploaded Aadhaar proof is not a valid or readable Aadhaar card. Please upload a clear photo of the front of your Aadhaar card."
+          },
+          400
+        );
+      }
+      extractedAadhaarName = String(aadhaarCheck.aadhaarName).trim();
+    }
+
     // Optional Proof Uploads (Address Proof & Aadhaar Proof) to R2
     const addressProofUploadTask =
       addressProof && typeof addressProof !== "string" && addressProof.name
         ? uploadToR2(addressProof, { folder: `user-proofs/${cleanMobile}` })
         : Promise.resolve(null);
 
-    const aadhaarProofUploadTask =
-      aadhaarProof && typeof aadhaarProof !== "string" && aadhaarProof.name
-        ? uploadToR2(aadhaarProof, { folder: `user-proofs/${cleanMobile}` })
-        : Promise.resolve(null);
+    const aadhaarProofUploadTask = hasAadhaarFile
+      ? uploadToR2(aadhaarProof, { folder: `user-proofs/${cleanMobile}` })
+      : Promise.resolve(null);
 
     const [uploadedAddressProofUrl, uploadedAadhaarProofUrl] = await Promise.all([
       addressProofUploadTask,
@@ -402,12 +465,15 @@ export const createHome = async (c) => {
         "UserInfo.role": userDoc?.["UserInfo.role"] || userDoc?.UserInfo?.role || UserInfo?.role || "user"
       };
 
-      // Attach uploaded proof URLs only if newly provided
+      // Attach uploaded proof URLs and extracted Aadhaar name only if newly provided
       if (uploadedAddressProofUrl) {
         setFields.addressProofUrl = uploadedAddressProofUrl;
       }
       if (uploadedAadhaarProofUrl) {
         setFields.aadhaarProofUrl = uploadedAadhaarProofUrl;
+      }
+      if (extractedAadhaarName) {
+        setFields.aadhaarName = extractedAadhaarName;
       }
 
       // Check combined proof count (newly uploaded + already saved) to toggle isVerified
@@ -463,7 +529,13 @@ export const createHome = async (c) => {
             }
           );
         }
-        return { homeId: existingHome._id.toString(), reused: true, userId, isVerified };
+        return {
+          homeId: existingHome._id.toString(),
+          reused: true,
+          userId,
+          isVerified,
+          aadhaarName: extractedAadhaarName || userDoc?.aadhaarName || null
+        };
       }
 
       // 8. Create Home with Coordinates
@@ -481,7 +553,13 @@ export const createHome = async (c) => {
         updatedAt: now
       });
 
-      return { homeId: homeInsert.insertedId.toString(), reused: false, userId, isVerified };
+      return {
+        homeId: homeInsert.insertedId.toString(),
+        reused: false,
+        userId,
+        isVerified,
+        aadhaarName: extractedAadhaarName || userDoc?.aadhaarName || null
+      };
     });
 
     return c.json({
@@ -490,7 +568,8 @@ export const createHome = async (c) => {
       data: {
         homeId: result.homeId,
         userId: result.userId,
-        isVerified: result.isVerified
+        isVerified: result.isVerified,
+        aadhaarName: result.aadhaarName
       }
     }, result.reused ? 200 : 201);
 
@@ -1386,58 +1465,28 @@ export const addMember = async (c) => {
   }
 };
 
-
-const FREE_GEMINI_KEYS = [
-  process.env.KEY_1,
-  process.env.KEY_2,
-  process.env.KEY_3,
-].filter(Boolean);
-
-let currentFreeKeyIndex = 0;
-
-// 2. Production Master Pay-As-You-Go Key
+// Production Master Pay-As-You-Go Key
 const MASTER_GEMINI_KEY = process.env.GEMINI_MASTER_KEY;
-
-// 3. Whitelisted Test Mobile Numbers (Normalized 10 digits)
-const TEST_NUMBERS = new Set([
-  "1111111111",
-  "2222222222",
-  "3333333333",
-  "4444444444",
-  "5555555555",
-  "9999999999"
-]);
-
 const GEMINI_MODEL = "gemini-3.8-flash";
 
 export const AIassist = async (c) => {
   try {
-    const { imageBase64, mimeType = "image/jpeg", mobile: bodyMobile } = await c.req.json();
+    const { imageBase64, mimeType = "image/jpeg" } = await c.req.json();
 
     if (!imageBase64) {
       return c.json({ success: false, message: "No imageBase64 provided" }, 400);
     }
 
+    if (!MASTER_GEMINI_KEY) {
+      console.error("❌ Master Gemini API key is missing from environment variables.");
+      return c.json(
+        { success: false, message: "Service temporarily unavailable: Master API key not configured." },
+        500
+      );
+    }
+
     // Strip data URI prefix if present
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-z]+;base64,/, "");
-
-    // Resolve and normalize caller's phone number
-    const currentUser = c.get("user");
-    const rawMobile =
-      currentUser?.mobile ||
-      currentUser?.UserInfo?.phoneNo ||
-      c.get("userMobile") ||
-      c.req.header("x-user-phone") ||
-      c.req.header("x-phone-no") ||
-      bodyMobile ||
-      "";
-
-    const cleanMobile = rawMobile
-      .toString()
-      .replace(/\D/g, "")
-      .replace(/^91(?=\d{10}$)/, "");
-
-    const isTestUser = TEST_NUMBERS.has(cleanMobile);
 
     const promptText = `Identify the object in the image.
 Allowed categories: Serviceable home appliances, electronics, electrical fittings, or plumbing (e.g., TV, Fridge, AC, Washing Machine, Geyser, Fan, Tap).
@@ -1448,96 +1497,26 @@ If the object does NOT belong to these categories (e.g., dustbin, furniture, clo
 If valid, return a raw JSON object with keys "brand" (string or null) and "product" (standardized name).
 Return ONLY the raw JSON object, no markdown.`;
 
-    let responseText;
+    const ai = new GoogleGenAI({ apiKey: MASTER_GEMINI_KEY });
 
-    // -------------------------------------------------------------
-    // SCENARIO A: REAL / PRODUCTION USER -> Master Key (Pay-As-You-Go)
-    // -------------------------------------------------------------
-    if (!isTestUser) {
-      if (!MASTER_GEMINI_KEY) {
-        console.error("❌ Master Gemini API key is missing from environment variables.");
-        return c.json({ success: false, message: "Service temporarily unavailable: Master API key not configured." }, 500);
-      }
-
-      console.log(`💳 Production User (${cleanMobile || "Unknown"}): Routing to Pay-As-You-Go Master Key`);
-      const ai = new GoogleGenAI({ apiKey: MASTER_GEMINI_KEY });
-
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: [
-          {
-            inlineData: {
-              mimeType: mimeType,
-              data: cleanBase64,
-            },
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: [
+        {
+          inlineData: {
+            mimeType: mimeType,
+            data: cleanBase64,
           },
-          promptText,
-        ],
-        config: {
-          responseMimeType: "application/json",
         },
-      });
+        promptText,
+      ],
+      config: {
+        responseMimeType: "application/json",
+      },
+    });
 
-      responseText = response.text;
-    }
-    // -------------------------------------------------------------
-    // SCENARIO B: TEST USER -> Rotating Free Keys
-    // -------------------------------------------------------------
-    else {
-      if (FREE_GEMINI_KEYS.length === 0) {
-        return c.json({ success: false, message: "No free-tier testing API keys configured." }, 500);
-      }
+    const responseText = response.text;
 
-      console.log(`🧪 Test User (${cleanMobile}): Routing to Free-Tier Rotating Keys`);
-      let geminiAttempts = 0;
-
-      while (geminiAttempts < FREE_GEMINI_KEYS.length) {
-        const apiKey = FREE_GEMINI_KEYS[currentFreeKeyIndex];
-
-        try {
-          console.log(`🤖 Attempting Free Gemini Key at index: ${currentFreeKeyIndex}`);
-          const ai = new GoogleGenAI({ apiKey });
-
-          const response = await ai.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: [
-              {
-                inlineData: {
-                  mimeType: mimeType,
-                  data: cleanBase64,
-                },
-              },
-              promptText,
-            ],
-            config: {
-              responseMimeType: "application/json",
-            },
-          });
-
-          responseText = response.text;
-          console.log("✅ Free Gemini Key execution successful!");
-          break;
-        } catch (err) {
-          console.warn(`⚠️ Free Gemini key index ${currentFreeKeyIndex} failed: ${err.message}`);
-          const status = err.status || err.code;
-          if (status === 429 || /quota|rate/i.test(err.message)) {
-            geminiAttempts++;
-            currentFreeKeyIndex = (currentFreeKeyIndex + 1) % FREE_GEMINI_KEYS.length;
-          } else {
-            throw err;
-          }
-        }
-      }
-
-      if (!responseText) {
-        return c.json(
-          { success: false, message: "All free Gemini API keys failed or quota exceeded." },
-          429
-        );
-      }
-    }
-
-    // Parse output safely
     // Parse output safely
     const cleanedText = responseText.replace(/```json|```/g, "").trim();
     let parsedResult;
