@@ -1,8 +1,29 @@
+import Razorpay from "razorpay";
 import { withDatabase } from "../utils/config.js";
 import { notifyUserByMobile } from "../utils/fcmHelper.js";
 
 const MONGODB_URI = process.env.MONGODB_URI;
 
+const getRazorpayClient = () => {
+  return new Razorpay({
+    key_id: process.env.RAZORPAY_KEY_ID,
+    key_secret: process.env.RAZORPAY_KEY_SECRET,
+  });
+};
+
+const issueFullRefund = async (booking) => {
+  const razorpay = getRazorpayClient();
+  const refundAmountPaise = Math.round(Number(booking.totalAmount) * 100);
+
+  return await razorpay.payments.refund(booking.razorpayPaymentId, {
+    amount: refundAmountPaise,
+    speed: "normal",
+    notes: {
+      bookingId: booking._id.toString(),
+      reason: "Owner did not respond within 1-hour window",
+    },
+  });
+};
 
 export const processDailyWarrantyExpiryJob = async (db, job) => {
   const devicesCollection = db.collection("devices");
@@ -130,6 +151,107 @@ export const processDailyWarrantyExpiryJob = async (db, job) => {
   }
 };
 
+export const processRentalTimeoutJob = async (db, job) => {
+  const bookingsCol = db.collection("rental-bookings");
+  const jobsQueue = db.collection("jobs_queue");
+  const attempts = (job.attempts || 0) + 1;
+
+  try {
+    const booking = await bookingsCol.findOne({ _id: job.bookingId });
+
+    // If booking doesn't exist or owner already responded, close the ticket
+    if (!booking || booking.status !== "AWAITING_OWNER") {
+      await jobsQueue.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            status: "completed",
+            lastRunAt: new Date(),
+            lockedAt: null,
+            lastError: null,
+            attempts,
+          },
+        }
+      );
+      return;
+    }
+
+    // Issue full Razorpay refund to renter
+    const refund = await issueFullRefund(booking);
+    const now = new Date();
+
+    await bookingsCol.updateOne(
+      { _id: booking._id, status: "AWAITING_OWNER" },
+      {
+        $set: {
+          status: "EXPIRED_REFUNDED",
+          razorpayRefundId: refund.id,
+          refundedAt: now.toISOString(),
+          updatedAt: now.toISOString(),
+        },
+      }
+    );
+
+    await jobsQueue.updateOne(
+      { _id: job._id },
+      {
+        $set: {
+          status: "completed",
+          lastRunAt: now,
+          lockedAt: null,
+          lastError: null,
+          attempts,
+        },
+      }
+    );
+
+    // Optional push notification to renter
+    if (booking.renterMobile) {
+      await notifyUserByMobile(booking.renterMobile.toString().trim(), {
+        title: "Rental Request Expired",
+        body: `Owner did not respond in time for ${
+          booking.productTitle || "your rental"
+        }. A full refund of ₹${booking.totalAmount} has been initiated.`,
+        data: {
+          type: "RENTAL_EXPIRED_REFUNDED",
+          bookingId: String(booking._id),
+          refundId: String(refund.id),
+        },
+      }).catch((err) =>
+        console.error(
+          `⚠️ [FCM Failed] Renter ${booking.renterMobile}:`,
+          err.message
+        )
+      );
+    }
+
+    console.log(
+      `✅ [RENTAL REFUND JOB] Auto-refunded booking ${booking._id} | Refund: ${refund.id}`
+    );
+  } catch (error) {
+    console.error(
+      `❌ [RENTAL REFUND JOB] Error for job ${job._id}:`,
+      error.message
+    );
+
+    // Retry after 5 minutes up to 5 attempts, then mark failed
+    const reachedMaxAttempts = attempts >= 5;
+    await jobsQueue.updateOne(
+      { _id: job._id },
+      {
+        $set: {
+          status: reachedMaxAttempts ? "failed" : "pending",
+          runAt: new Date(Date.now() + 5 * 60 * 1000),
+          lastRunAt: new Date(),
+          lockedAt: null,
+          lastError: error.message,
+          attempts,
+        },
+      }
+    );
+  }
+};
+
 export const startQueueRunner = () => {
   console.log("🚀 Zhini Queue Runner initialized (Polling every 30s)");
 
@@ -157,6 +279,8 @@ export const startQueueRunner = () => {
 
         if (activeJob.taskType === "DAILY_WARRANTY_EXPIRY_CHECK") {
           await processDailyWarrantyExpiryJob(db, activeJob);
+        } else if (activeJob.taskType === "RENTAL_OWNER_TIMEOUT") {
+          await processRentalTimeoutJob(db, activeJob);
         }
       });
     } catch (error) {
@@ -164,4 +288,3 @@ export const startQueueRunner = () => {
     }
   }, 30000);
 };
-
