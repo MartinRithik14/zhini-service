@@ -85,8 +85,8 @@ app.use("*", async (c, next) => {
   const isCrashLogger = (path === '/crash/add' || path.startsWith('/crash')) && method === 'POST';
   const userOnboardEndpoint = (path === '/product/home' || path === '/product/home/') && method === 'POST';
   const userSessionEndpoint = (path === '/product/session' || path === '/product/session/') && method === 'POST';
-
-  if (isMetrics || isCrashLogger || userOnboardEndpoint || userSessionEndpoint) {
+  const razorpayWebhookEndpoint = (path === '/rental/webhook' || path === '/rental/webhook/') && method === 'POST';
+  if (isMetrics || isCrashLogger || userOnboardEndpoint || userSessionEndpoint || razorpayWebhookEndpoint) {
     return next();
   }
 
