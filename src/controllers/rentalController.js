@@ -357,16 +357,23 @@ export const razorpayWebhook = async (c) => {
     const event = JSON.parse(rawBody);
     const eventType = event?.event;
     const paymentEntity = event?.payload?.payment?.entity;
+    const refundEntity = event?.payload?.refund?.entity;
 
-    if (!paymentEntity) {
-      return c.json({ success: true, message: "Ignored non-payment event." }, 200);
+    const isPaymentEvent =
+      eventType === "payment.captured" || eventType === "payment.failed";
+    const isRefundEvent =
+      eventType === "refund.processed" || eventType === "refund.failed";
+
+    if (!isPaymentEvent && !isRefundEvent) {
+      return c.json({ success: true, message: `Ignored event: ${eventType}` }, 200);
     }
 
-    const razorpayOrderId = paymentEntity.order_id;
-    const razorpayPaymentId = paymentEntity.id;
+    if (isPaymentEvent && (!paymentEntity || !paymentEntity.order_id)) {
+      return c.json({ success: true, message: "No payment order_id found on event." }, 200);
+    }
 
-    if (!razorpayOrderId) {
-      return c.json({ success: true, message: "No order_id found on event." }, 200);
+    if (isRefundEvent && (!refundEntity || !refundEntity.id)) {
+      return c.json({ success: true, message: "No refund id found on event." }, 200);
     }
 
     await withDatabase(process.env.MONGODB_URI, async (db) => {
@@ -377,6 +384,8 @@ export const razorpayWebhook = async (c) => {
 
       // 4. Payment Captured -> Move to AWAITING_OWNER, enqueue 1-hour timeout job & notify owner
       if (eventType === "payment.captured") {
+        const razorpayOrderId = paymentEntity.order_id;
+        const razorpayPaymentId = paymentEntity.id;
         const oneHourDate = new Date(nowDate.getTime() + 60 * 60 * 1000);
         const oneHourLater = oneHourDate.toISOString();
 
@@ -439,6 +448,9 @@ export const razorpayWebhook = async (c) => {
 
       // 5. Payment Failed -> Mark booking as PAYMENT_FAILED
       else if (eventType === "payment.failed") {
+        const razorpayOrderId = paymentEntity.order_id;
+        const razorpayPaymentId = paymentEntity.id;
+
         await bookingsCol.updateOne(
           {
             razorpayOrderId,
@@ -453,6 +465,45 @@ export const razorpayWebhook = async (c) => {
           }
         );
         console.log(`❌ Payment failed for ${razorpayOrderId}`);
+      }
+
+      // 6. Refund Processed / Failed -> Sync depositRefundStatus (or full refund status)
+      else if (isRefundEvent) {
+        const refundId = refundEntity.id;
+        const paymentId = refundEntity.payment_id;
+        const newRefundStatus =
+          eventType === "refund.processed" ? "PROCESSED" : "FAILED";
+
+        const booking = await bookingsCol.findOne({
+          $or: [
+            { depositRefundId: refundId },
+            { razorpayRefundId: refundId },
+            ...(paymentId ? [{ razorpayPaymentId: paymentId }] : []),
+          ],
+        });
+
+        if (booking) {
+          const isDepositRefund = booking.depositRefundId === refundId;
+          const updateFields = isDepositRefund
+            ? {
+                depositRefundStatus: newRefundStatus,
+                depositRefundUpdatedAt: now,
+                updatedAt: now,
+              }
+            : {
+                razorpayRefundId: booking.razorpayRefundId || refundId,
+                refundStatus: newRefundStatus,
+                updatedAt: now,
+              };
+
+          await bookingsCol.updateOne({ _id: booking._id }, { $set: updateFields });
+
+          console.log(
+            `${eventType === "refund.processed" ? "✅" : "❌"} Refund ${newRefundStatus} for ${refundId} (booking ${booking._id})`
+          );
+        } else {
+          console.warn(`⚠️ Refund webhook ${refundId} did not match any booking.`);
+        }
       }
     });
 
@@ -1160,6 +1211,8 @@ export const getNearbyRentalProducts = async (c) => {
           },
           {
             $project: {
+              _id: 1,
+              productId: { $toString: "$_id" },
               title: 1,
               description: { $ifNull: ["$description", ""] },
               category: 1,
@@ -1460,6 +1513,127 @@ export const getRenterRentalBookings = async (c) => {
       {
         success: false,
         message: "Failed to fetch renter rental bookings.",
+        error: error.message,
+      },
+      500
+    );
+  }
+};
+
+
+
+export const rateRentalBooking = async (c) => {
+  try {
+    const bookingId = c.req.param("bookingId");
+    if (!bookingId || !ObjectId.isValid(bookingId)) {
+      return c.json(
+        { success: false, message: "A valid bookingId is required." },
+        400
+      );
+    }
+
+    const body = await c.req.json();
+    const reviewerMobile = body?.reviewerMobile?.toString().trim();
+    const rating = Number(body?.rating);
+    const comment = body?.comment ? body.comment.toString().trim() : "";
+
+    if (!reviewerMobile) {
+      return c.json(
+        { success: false, message: "reviewerMobile is required." },
+        400
+      );
+    }
+
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return c.json(
+        { success: false, message: "rating must be a whole number between 1 and 5." },
+        400
+      );
+    }
+
+    const bookingObjId = new ObjectId(bookingId);
+
+    const result = await withDatabase(process.env.MONGODB_URI, async (db) => {
+      const bookingsCol = db.collection("rental-bookings");
+      const booking = await bookingsCol.findOne({ _id: bookingObjId });
+
+      if (!booking) {
+        return { error: "Booking not found.", status: 404 };
+      }
+
+      if (booking.status !== "COMPLETED") {
+        return {
+          error: "Ratings can only be submitted after the rental is COMPLETED.",
+          status: 400,
+        };
+      }
+
+      const ownerMobile = booking.ownerMobile?.toString().trim();
+      const renterMobile = booking.renterMobile?.toString().trim();
+
+      let ratingField = null;
+      if (reviewerMobile === ownerMobile) {
+        ratingField = "ratings.ownerToRenter";
+      } else if (reviewerMobile === renterMobile) {
+        ratingField = "ratings.renterToOwner";
+      } else {
+        return {
+          error: "You are not authorized to rate this booking.",
+          status: 403,
+        };
+      }
+
+      const existingRatings = booking.ratings || {};
+      const key = ratingField.split(".")[1]; // "ownerToRenter" or "renterToOwner"
+      if (existingRatings[key]) {
+        return {
+          error: "You have already submitted a rating for this booking.",
+          status: 400,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const ratingEntry = {
+        stars: rating,
+        comment,
+        ratedAt: now,
+      };
+
+      await bookingsCol.updateOne(
+        { _id: bookingObjId },
+        {
+          $set: {
+            [ratingField]: ratingEntry,
+            updatedAt: now,
+          },
+        }
+      );
+
+      return { key, ratingEntry };
+    });
+
+    if (result.error) {
+      return c.json({ success: false, message: result.error }, result.status);
+    }
+
+    return c.json(
+      {
+        success: true,
+        message: "Rating submitted successfully.",
+        data: {
+          bookingId,
+          type: result.key,
+          rating: result.ratingEntry,
+        },
+      },
+      200
+    );
+  } catch (error) {
+    console.error("❌ Rate Rental Booking Error:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to submit rating.",
         error: error.message,
       },
       500
