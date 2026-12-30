@@ -1321,13 +1321,13 @@ export const deleteAccount = async (c) => {
 export const addMember = async (c) => {
   try {
     const body = await c.req.json().catch(async () => await c.req.parseBody());
-    const { homeId, myMobile, newName, newMobile } = body;
+    const { homeId, myMobile, newName, newMobile, relation } = body;
 
     // 1. Validate required inputs
-    if (!homeId || !myMobile || !newMobile || !newName) {
+    if (!homeId || !myMobile || !newMobile || !newName || !relation) {
       return c.json({
         success: false,
-        message: "Missing fields! homeId, myMobile, newName, and newMobile are required."
+        message: "Missing fields! homeId, myMobile, newName, newMobile, and relation are required."
       }, 400);
     }
 
@@ -1335,6 +1335,7 @@ export const addMember = async (c) => {
     const cleanMyMobile = myMobile.toString().trim();
     const cleanNewMobile = newMobile.toString().trim();
     const cleanNewName = newName.toString().trim();
+    const cleanRelation = relation.toString().trim();
 
     if (!ObjectId.isValid(cleanHomeId)) {
       return c.json({ success: false, message: "Invalid homeId format." }, 400);
@@ -1405,7 +1406,10 @@ export const addMember = async (c) => {
               devices: []
             }
           },
-          $set: { updatedAt: now }
+          $set: {
+            relation: cleanRelation,
+            updatedAt: now
+          }
         },
         { upsert: true, returnDocument: "after" }
       );
@@ -1456,7 +1460,7 @@ export const addMember = async (c) => {
     return c.json({
       success: true,
       message: `${cleanNewName} added successfully!`,
-      data: { homeId: cleanHomeId, memberUserId: result.newUserId }
+      data: { homeId: cleanHomeId, memberUserId: result.newUserId, relation: cleanRelation }
     }, 200);
 
   } catch (error) {

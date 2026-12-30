@@ -931,19 +931,43 @@ export const completeRentalReturn = async (c, parsedBody = null) => {
   }
 };
 
-/**
- * Step 5A: Verify Pickup OTP when renter collects the item
- * POST /rental/bookings/:bookingId/verify-pickup
- * Body: { otp, ownerMobile }
- */
+
+// Small helper to accept 1 or many File objects from multipart/form-data
+const extractImageFiles = (field) => {
+  if (!field) return [];
+  const items = Array.isArray(field) ? field : [field];
+  return items.filter((item) => item instanceof File && item.size > 0);
+};
+
+// Small helper to resolve owner's homeId for the R2 path: homes/<homeId>/product-safety/...
+const resolveHomeIdForBooking = async (db, booking) => {
+  if (booking.homeId) return booking.homeId.toString();
+  if (booking.ownerHomeId) return booking.ownerHomeId.toString();
+
+  if (booking.productId && ObjectId.isValid(booking.productId)) {
+    const product = await db.collection("rental-products").findOne(
+      { _id: new ObjectId(booking.productId) },
+      { projection: { homeId: 1 } }
+    );
+    if (product?.homeId) return product.homeId.toString();
+  }
+
+  return null;
+};
+
 export const verifyPickupOtp = async (c) => {
   try {
     const bookingId = c.req.param("bookingId");
-    const body = await c.req.json();
+    const contentType = c.req.header("content-type") || "";
+    const body = contentType.includes("multipart/form-data")
+      ? await c.req.parseBody({ all: true })
+      : await c.req.json();
+
     const otp = (body.otp || "").toString().trim();
     const ownerMobile = (body.ownerMobile || c.req.header("x-user-phone") || "")
       .toString()
       .trim();
+    const beforeImageFiles = extractImageFiles(body.beforeImages);
 
     if (!bookingId || !ObjectId.isValid(bookingId)) {
       return c.json({ success: false, message: "Valid bookingId is required." }, 400);
@@ -955,6 +979,13 @@ export const verifyPickupOtp = async (c) => {
 
     if (!ownerMobile) {
       return c.json({ success: false, message: "ownerMobile is required." }, 400);
+    }
+
+    if (beforeImageFiles.length === 0) {
+      return c.json(
+        { success: false, message: "At least one beforeImages photo is required." },
+        400
+      );
     }
 
     const result = await withDatabase(process.env.MONGODB_URI, async (db) => {
@@ -980,6 +1011,23 @@ export const verifyPickupOtp = async (c) => {
         return { error: "Invalid pickup OTP.", status: 400 };
       }
 
+      // Upload only after OTP & status are verified (no orphan R2 files)
+      const homeId = await resolveHomeIdForBooking(db, booking);
+      const uploadedBeforeUrls = (
+        await Promise.all(
+          beforeImageFiles.map((file) =>
+            uploadToR2(file, {
+              homeId,
+              folder: `product-safety/${bookingId}/before`,
+            })
+          )
+        )
+      ).filter(Boolean);
+
+      if (uploadedBeforeUrls.length === 0) {
+        return { error: "Failed to upload beforeImages.", status: 500 };
+      }
+
       const now = new Date().toISOString();
       const returnOtp = generateOtp();
 
@@ -990,7 +1038,8 @@ export const verifyPickupOtp = async (c) => {
             status: "ACTIVE_RENTAL",
             pickupVerifiedAt: now,
             pickupOtp: null, // Clear used OTP
-            returnOtp,      // Ready for when renter returns the item
+            returnOtp,       // Ready for when renter returns the item
+            beforeImages: uploadedBeforeUrls,
             updatedAt: now,
           },
         }
@@ -1000,7 +1049,7 @@ export const verifyPickupOtp = async (c) => {
         bookingId: booking._id.toString(),
         status: "ACTIVE_RENTAL",
         pickupVerifiedAt: now,
-
+        beforeImages: uploadedBeforeUrls,
       };
     });
 
@@ -1031,18 +1080,23 @@ export const verifyPickupOtp = async (c) => {
 
 
 /**
- * Step 5B: Verify Return OTP when item is returned, then settle deposit & rent
- * POST /rental/bookings/:bookingId/verify-return
- * Body: { otp, ownerMobile, ownerUpiId?, ownerAccountNumber?, ownerIfsc?, ownerName? }
+- Step 5B: Verify Return OTP when item is returned, then settle deposit & rent
+- POST /rental/bookings/:bookingId/verify-return
+- Form-data: { otp, ownerMobile, afterImages (1+ files), ownerUpiId?, ownerAccountNumber?, ownerIfsc?, ownerName? }
  */
 export const verifyReturnOtp = async (c) => {
   try {
     const bookingId = c.req.param("bookingId");
-    const body = await c.req.json();
+    const contentType = c.req.header("content-type") || "";
+    const body = contentType.includes("multipart/form-data")
+      ? await c.req.parseBody({ all: true })
+      : await c.req.json();
+
     const otp = (body.otp || "").toString().trim();
     const ownerMobile = (body.ownerMobile || c.req.header("x-user-phone") || "")
       .toString()
       .trim();
+    const afterImageFiles = extractImageFiles(body.afterImages);
 
     if (!bookingId || !ObjectId.isValid(bookingId)) {
       return c.json({ success: false, message: "Valid bookingId is required." }, 400);
@@ -1054,6 +1108,13 @@ export const verifyReturnOtp = async (c) => {
 
     if (!ownerMobile) {
       return c.json({ success: false, message: "ownerMobile is required." }, 400);
+    }
+
+    if (afterImageFiles.length === 0) {
+      return c.json(
+        { success: false, message: "At least one afterImages photo is required." },
+        400
+      );
     }
 
     const check = await withDatabase(process.env.MONGODB_URI, async (db) => {
@@ -1079,6 +1140,23 @@ export const verifyReturnOtp = async (c) => {
         return { error: "Invalid return OTP.", status: 400 };
       }
 
+      // Upload only after OTP & status are verified (no orphan R2 files)
+      const homeId = await resolveHomeIdForBooking(db, booking);
+      const uploadedAfterUrls = (
+        await Promise.all(
+          afterImageFiles.map((file) =>
+            uploadToR2(file, {
+              homeId,
+              folder: `product-safety/${bookingId}/after`,
+            })
+          )
+        )
+      ).filter(Boolean);
+
+      if (uploadedAfterUrls.length === 0) {
+        return { error: "Failed to upload afterImages.", status: 500 };
+      }
+
       const now = new Date().toISOString();
 
       await bookingsCol.updateOne(
@@ -1087,12 +1165,13 @@ export const verifyReturnOtp = async (c) => {
           $set: {
             returnVerifiedAt: now,
             returnOtp: null, // Clear used OTP
+            afterImages: uploadedAfterUrls,
             updatedAt: now,
           },
         }
       );
 
-      return { verified: true };
+      return { verified: true, afterImages: uploadedAfterUrls };
     });
 
     if (check.error) {
